@@ -1,0 +1,13 @@
+api-keys.txt
+.env
+.env.*
+!.env.example
+node_modules/
+dist/
+server-dist/
+playwright-report/
+test-results/
+coverage/
+.DS_Store
+npm-debug.log*
+debug.log

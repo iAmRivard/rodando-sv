@@ -1,0 +1,53 @@
+{
+  "name": "rodando-sv",
+  "version": "1.0.0",
+  "private": true,
+  "type": "module",
+  "license": "MIT",
+  "engines": {
+    "node": ">=22.12.0"
+  },
+  "scripts": {
+    "dev": "concurrently -k -n web,realtime -c cyan,green \"vite --host 0.0.0.0\" \"tsx watch server/index.ts\"",
+    "dev:web": "vite --host 0.0.0.0",
+    "dev:server": "tsx watch server/index.ts",
+    "start": "node server-dist/server/index.js",
+    "typecheck": "tsc -p tsconfig.app.json --noEmit && tsc -p tsconfig.server.json --noEmit",
+    "test:unit": "vitest run tests/unit",
+    "test:integration": "vitest run tests/integration --no-file-parallelism",
+    "test:browser": "playwright test",
+    "test:docker": "node tests/docker/smoke.mjs",
+    "test:wss": "node tests/docker/wss.mjs",
+    "check:pmtiles": "node scripts/check-pmtiles.mjs",
+    "check:bundle": "node scripts/check-bundle-secrets.mjs dist",
+    "check:budget": "node scripts/check-bundle-budget.mjs dist",
+    "build:client": "vite build",
+    "build:server": "tsc -p tsconfig.server.json",
+    "build": "npm run check:pmtiles && npm run build:client && npm run build:server",
+    "check:fast": "npm run typecheck && npm run test:unit && npm run test:integration && npm run build",
+    "check:release": "npm run check:fast && npm run check:bundle && npm run check:budget && npm run test:browser"
+  },
+  "dependencies": {
+    "@phosphor-icons/react": "^2.1.10",
+    "@fontsource/noto-sans": "^5.2.8",
+    "maplibre-gl": "^5.24.0",
+    "pmtiles": "^4.4.0",
+    "react": "^19.2.0",
+    "react-dom": "^19.2.0",
+    "socket.io": "^4.8.1",
+    "socket.io-client": "^4.8.1",
+    "zustand": "^5.0.8"
+  },
+  "devDependencies": {
+    "@playwright/test": "^1.55.0",
+    "@types/node": "^24.5.2",
+    "@types/react": "^19.1.16",
+    "@types/react-dom": "^19.1.9",
+    "@vitejs/plugin-react": "^5.0.4",
+    "concurrently": "^9.2.1",
+    "tsx": "^4.20.6",
+    "typescript": "^6.0.2",
+    "vite": "^8.0.0",
+    "vitest": "^4.0.18"
+  }
+}

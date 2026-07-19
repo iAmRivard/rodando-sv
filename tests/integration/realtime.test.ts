@@ -1,0 +1,438 @@
+import type { AddressInfo } from 'node:net';
+import { afterEach, describe, expect, it } from 'vitest';
+import { io as connectSocket, type Socket } from 'socket.io-client';
+import { createRealtimeServer, type RealtimeServer } from '../../server/app.js';
+import type {
+  ClientToServerEvents,
+  JoinProfile,
+  PlayerCorrection,
+  RaceState,
+  ServerToClientEvents,
+  SystemError,
+  WorldJoined,
+  WorldSnapshot,
+} from '../../shared/contracts.js';
+import { distanceMeters, moveCoordinate } from '../../shared/geo.js';
+import { SPAWN_POINTS } from '../../shared/world.js';
+
+type TestClient = Socket<ServerToClientEvents, ClientToServerEvents>;
+
+const clients: TestClient[] = [];
+const services: RealtimeServer[] = [];
+
+afterEach(async () => {
+  for (const client of clients.splice(0)) client.disconnect();
+  for (const service of services.splice(0)) await service.close();
+});
+
+function timeout<T>(label: string, ms = 2_500): Promise<T> {
+  return new Promise((_, reject) => {
+    const timer = setTimeout(() => reject(new Error(`Timed out waiting for ${label}`)), ms);
+    timer.unref();
+  });
+}
+
+async function startServer(
+  maxPlayers = 4,
+  joinTimeoutMs = 10_000,
+  publicOrigin: string | null = null,
+  resumeTtlMs = 500,
+  random: () => number = () => 0,
+  raceStart?: [number, number],
+): Promise<{ service: RealtimeServer; url: string }> {
+  const firstSpawn = SPAWN_POINTS[0]!;
+  const secondAvailableSpawn = SPAWN_POINTS[2]!;
+  const testStart: [number, number] =
+    raceStart ??
+    [
+      (firstSpawn.longitude + secondAvailableSpawn.longitude) / 2,
+      (firstSpawn.latitude + secondAvailableSpawn.latitude) / 2,
+    ];
+  const finish = moveCoordinate(testStart, 90, 1);
+  const service = createRealtimeServer({
+    config: {
+      maxPlayers,
+      snapshotHz: 20,
+      resumeTtlMs,
+      logLevel: 'silent',
+      publicOrigin,
+      worldId: 'san-salvador',
+    },
+    world: {
+      random,
+      joinTimeoutMs,
+      race: {
+        gates: [
+          {
+            index: 0,
+            center: testStart,
+            radiusMeters: 80,
+          },
+          { index: 1, center: finish, radiusMeters: 80 },
+        ],
+        timing: { countdownMs: 60, timeLimitMs: 1_000, resultsMs: 80 },
+      },
+    },
+  });
+  services.push(service);
+  const address = (await service.listen(0, '127.0.0.1')) as AddressInfo;
+  return { service, url: `http://127.0.0.1:${address.port}` };
+}
+
+function createClient(
+  url: string,
+  autoConnect = true,
+  origin?: string,
+): TestClient {
+  const socket = connectSocket(url, {
+    path: '/socket.io/',
+    transports: ['websocket'],
+    forceNew: true,
+    reconnection: false,
+    autoConnect,
+    extraHeaders: origin ? { Origin: origin } : undefined,
+  });
+  clients.push(socket);
+  return socket;
+}
+
+async function connect(url: string, origin?: string): Promise<TestClient> {
+  const socket = createClient(url, true, origin);
+  await Promise.race([
+    new Promise<void>((resolve, reject) => {
+      socket.once('connect', () => resolve());
+      socket.once('connect_error', reject);
+    }),
+    timeout<void>('socket connection'),
+  ]);
+  return socket;
+}
+
+function waitForDisconnect(socket: TestClient): Promise<string> {
+  if (socket.disconnected) return Promise.resolve('already-disconnected');
+  return Promise.race([
+    new Promise<string>((resolve) => socket.once('disconnect', resolve)),
+    timeout<string>('socket disconnect'),
+  ]);
+}
+
+function join(socket: TestClient, profile: JoinProfile): Promise<WorldJoined> {
+  const result = Promise.race([
+    new Promise<WorldJoined>((resolve) => socket.once('world:joined', resolve)),
+    timeout<WorldJoined>('world:joined'),
+  ]);
+  socket.emit('world:join', profile);
+  return result;
+}
+
+function waitForSnapshot(
+  socket: TestClient,
+  predicate: (snapshot: WorldSnapshot) => boolean,
+): Promise<WorldSnapshot> {
+  return Promise.race([
+    new Promise<WorldSnapshot>((resolve) => {
+      const listener = (snapshot: WorldSnapshot): void => {
+        if (!predicate(snapshot)) return;
+        socket.off('world:snapshot', listener);
+        resolve(snapshot);
+      };
+      socket.on('world:snapshot', listener);
+    }),
+    timeout<WorldSnapshot>('matching world snapshot'),
+  ]);
+}
+
+function waitForRace(
+  socket: TestClient,
+  predicate: (state: RaceState) => boolean,
+): Promise<RaceState> {
+  return Promise.race([
+    new Promise<RaceState>((resolve) => {
+      const listener = (state: RaceState): void => {
+        if (!predicate(state)) return;
+        socket.off('race:state', listener);
+        resolve(state);
+      };
+      socket.on('race:state', listener);
+    }),
+    timeout<RaceState>('matching race state'),
+  ]);
+}
+
+function waitForError(socket: TestClient, code: SystemError['code']): Promise<SystemError> {
+  return Promise.race([
+    new Promise<SystemError>((resolve) => {
+      const listener = (error: SystemError): void => {
+        if (error.code !== code) return;
+        socket.off('system:error', listener);
+        resolve(error);
+      };
+      socket.on('system:error', listener);
+    }),
+    timeout<SystemError>(`system error ${code}`),
+  ]);
+}
+
+function waitForCorrection(socket: TestClient): Promise<PlayerCorrection> {
+  return Promise.race([
+    new Promise<PlayerCorrection>((resolve) => socket.once('player:correction', resolve)),
+    timeout<PlayerCorrection>('player correction'),
+  ]);
+}
+
+const ana: JoinProfile = { nickname: 'Ana', body: 'torogoz', color: 'cielo' };
+const beto: JoinProfile = { nickname: 'Beto', body: 'coyote-4x4', color: 'magma' };
+
+describe('realtime world', () => {
+  it('serves health, exchanges movement, runs a duel and resumes a player', async () => {
+    const { url } = await startServer();
+    const healthResponse = await fetch(`${url}/healthz`);
+    expect(healthResponse.status).toBe(200);
+    expect(await healthResponse.json()).toMatchObject({
+      ok: true,
+      worldId: 'san-salvador',
+      players: 0,
+      capacity: 4,
+    });
+
+    const first = await connect(url);
+    const second = await connect(url);
+    const joinedFirst = await join(first, ana);
+    const joinedSecond = await join(second, beto);
+    expect(joinedFirst.selfId).not.toBe(joinedSecond.selfId);
+
+    const moved = moveCoordinate(
+      [joinedFirst.spawn.longitude, joinedFirst.spawn.latitude],
+      90,
+      1,
+    );
+    const movementSeen = waitForSnapshot(second, (snapshot) => {
+      const remote = snapshot.players.find(
+        (entry) => entry.playerId === joinedFirst.selfId,
+      );
+      return Boolean(remote && Math.abs(remote.longitude - moved[0]) < 0.000_000_1);
+    });
+    first.emit('player:state', {
+      seq: 0,
+      longitude: moved[0],
+      latitude: moved[1],
+      heading: 90,
+      speed: 4,
+      clientTime: Date.now(),
+    });
+    const snapshot = await movementSeen;
+    expect(snapshot.players.map((entry) => entry.playerId)).toEqual(
+      expect.arrayContaining([joinedFirst.selfId, joinedSecond.selfId]),
+    );
+
+    const countdown = waitForRace(
+      first,
+      (state) => state.status === 'countdown' && state.participants.length === 2,
+    );
+    const firstGrid = waitForCorrection(first);
+    const secondGrid = waitForCorrection(second);
+    first.emit('race:join');
+    second.emit('race:join');
+    const [firstPlacement, secondPlacement] = await Promise.all([firstGrid, secondGrid]);
+    expect(firstPlacement.state.latitude).not.toBe(secondPlacement.state.latitude);
+    const sharedCountdown = await countdown;
+    expect(sharedCountdown.status).toBe('countdown');
+    expect(sharedCountdown.participants.map((entry) => entry.gridPosition)).toEqual([1, 2]);
+    expect(sharedCountdown.participants.every((entry) => entry.status === 'ready')).toBe(true);
+    const running = waitForRace(first, (state) => state.status === 'running');
+    await running;
+
+    const results = waitForRace(
+      first,
+      (state) =>
+        state.status === 'results' &&
+        state.participants.filter((entry) => entry.status === 'finished').length === 2,
+    );
+    first.emit('player:state', {
+      seq: 1,
+      longitude: firstPlacement.state.longitude,
+      latitude: firstPlacement.state.latitude,
+      heading: firstPlacement.state.heading,
+      speed: 0,
+      clientTime: Date.now(),
+    });
+    second.emit('player:state', {
+      seq: 0,
+      longitude: secondPlacement.state.longitude,
+      latitude: secondPlacement.state.latitude,
+      heading: secondPlacement.state.heading,
+      speed: 0,
+      clientTime: Date.now(),
+    });
+    const finished = await results;
+    expect(finished.standings).toHaveLength(2);
+
+    const left = Promise.race([
+      new Promise<string>((resolve) => second.once('player:left', resolve)),
+      timeout<string>('player:left'),
+    ]);
+    first.disconnect();
+    expect(await left).toBe(joinedFirst.selfId);
+
+    const resumedSocket = await connect(url);
+    const resumed = await join(resumedSocket, {
+      ...ana,
+      resumeToken: joinedFirst.resumeToken,
+    });
+    expect(resumed.resumed).toBe(true);
+    expect(resumed.selfId).toBe(joinedFirst.selfId);
+    expect(resumed.spawn.longitude).toBeCloseTo(firstPlacement.state.longitude, 7);
+    expect(resumed.resumeToken).not.toBe(joinedFirst.resumeToken);
+  });
+
+  it('supports a solo sprint and rejects joins beyond world capacity', async () => {
+    const { url } = await startServer(1);
+    const first = await connect(url);
+    const joined = await join(first, ana);
+    const second = await connect(url);
+    const fullError = waitForError(second, 'SERVER_FULL');
+    second.emit('world:join', beto);
+    expect(await fullError).toMatchObject({ code: 'SERVER_FULL', recoverable: true });
+
+    const soloGrid = waitForCorrection(first);
+    first.emit('race:join');
+    const soloPlacement = await soloGrid;
+    await waitForRace(first, (state) => state.status === 'running');
+    const results = waitForRace(
+      first,
+      (state) => state.status === 'results' && state.participants[0]?.status === 'finished',
+    );
+    first.emit('player:state', {
+      seq: 0,
+      longitude: soloPlacement.state.longitude,
+      latitude: soloPlacement.state.latitude,
+      heading: soloPlacement.state.heading,
+      speed: 0,
+      clientTime: Date.now(),
+    });
+    const state = await results;
+    expect(state.standings).toHaveLength(1);
+    expect(state.standings[0]!.playerId).toBe(joined.selfId);
+  });
+
+  it('counts idle sockets, expires them and never sends them world snapshots', async () => {
+    const { url } = await startServer(2, 120);
+    const playerSocket = await connect(url);
+    await join(playerSocket, ana);
+
+    const idleSocket = await connect(url);
+    let idleSnapshots = 0;
+    idleSocket.on('world:snapshot', () => {
+      idleSnapshots += 1;
+    });
+    const idleExpired = waitForError(idleSocket, 'NOT_JOINED');
+    const idleDisconnected = waitForDisconnect(idleSocket);
+
+    const overflowSocket = createClient(url, false);
+    const fullError = waitForError(overflowSocket, 'SERVER_FULL');
+    const overflowDisconnected = Promise.race([
+      new Promise<string>((resolve) => overflowSocket.once('disconnect', resolve)),
+      timeout<string>('overflow socket disconnect'),
+    ]);
+    overflowSocket.connect();
+    expect(await fullError).toMatchObject({ code: 'SERVER_FULL' });
+    await overflowDisconnected;
+
+    expect(await idleExpired).toMatchObject({ code: 'NOT_JOINED' });
+    await idleDisconnected;
+    expect(idleSnapshots).toBe(0);
+
+    const replacement = await connect(url);
+    const joinedReplacement = await join(replacement, beto);
+    expect(joinedReplacement.resumed).toBe(false);
+  });
+
+  it('allows the configured or absent Origin and rejects a different WebSocket Origin', async () => {
+    const allowedOrigin = 'https://rodando.example';
+    const { url } = await startServer(3, 10_000, allowedOrigin);
+
+    const browserClient = await connect(url, allowedOrigin);
+    expect((await join(browserClient, ana)).worldId).toBe('san-salvador');
+
+    const cliClient = await connect(url);
+    expect((await join(cliClient, beto)).worldId).toBe('san-salvador');
+
+    const maliciousClient = createClient(url, false, 'https://malicioso.example');
+    const rejected = Promise.race([
+      new Promise<Error>((resolve) => maliciousClient.once('connect_error', resolve)),
+      timeout<Error>('malicious Origin rejection'),
+    ]);
+    maliciousClient.connect();
+    expect((await rejected).message).toBeTruthy();
+    expect(maliciousClient.connected).toBe(false);
+  });
+
+  it('assigns a new identity and spawn after a resume token expires', async () => {
+    let spawnSelection = 0;
+    const { url } = await startServer(
+      2,
+      10_000,
+      null,
+      100,
+      () => (spawnSelection++ === 0 ? 0 : 0.999_999),
+    );
+    const firstSocket = await connect(url);
+    const firstJoin = await join(firstSocket, ana);
+    firstSocket.disconnect();
+    await new Promise<void>((resolve) => setTimeout(resolve, 140));
+
+    const returningSocket = await connect(url);
+    const returningJoin = await join(returningSocket, {
+      ...ana,
+      resumeToken: firstJoin.resumeToken,
+    });
+    expect(returningJoin.resumed).toBe(false);
+    expect(returningJoin.selfId).not.toBe(firstJoin.selfId);
+    expect(returningJoin.spawn.id).not.toBe(firstJoin.spawn.id);
+  });
+
+  it('removes a forward-spawn advantage with an authoritative grid correction', async () => {
+    const spawn = SPAWN_POINTS[0]!;
+    const spawnCoordinate: [number, number] = [spawn.longitude, spawn.latitude];
+    const startBehindSpawn = moveCoordinate(spawnCoordinate, 270, 100);
+    const { url } = await startServer(
+      2,
+      10_000,
+      null,
+      500,
+      () => 0,
+      startBehindSpawn,
+    );
+    const socket = await connect(url);
+    const joined = await join(socket, ana);
+    expect(
+      distanceMeters(
+        [joined.spawn.longitude, joined.spawn.latitude],
+        startBehindSpawn,
+      ),
+    ).toBeGreaterThan(90);
+
+    const gridCorrection = waitForCorrection(socket);
+    const running = waitForRace(socket, (state) => state.status === 'running');
+    socket.emit('race:join');
+    const grid = await gridCorrection;
+    const gridCoordinate: [number, number] = [grid.state.longitude, grid.state.latitude];
+    expect(distanceMeters(gridCoordinate, startBehindSpawn)).toBeLessThan(80);
+    expect(grid.state.speed).toBe(0);
+    expect(grid.state.heading).toBeCloseTo(90, 2);
+
+    const lockedCorrection = waitForCorrection(socket);
+    socket.emit('player:state', {
+      seq: 0,
+      longitude: joined.spawn.longitude,
+      latitude: joined.spawn.latitude,
+      heading: joined.spawn.heading,
+      speed: 0,
+      clientTime: Date.now(),
+    });
+    const locked = await lockedCorrection;
+    expect(locked.state.longitude).toBeCloseTo(grid.state.longitude, 8);
+    expect(locked.state.latitude).toBeCloseTo(grid.state.latitude, 8);
+    expect((await running).participants[0]).toMatchObject({ status: 'racing' });
+  });
+});

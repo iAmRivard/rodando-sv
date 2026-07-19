@@ -1,0 +1,11 @@
+services:
+  web:
+    ports:
+      - "${WEB_PORT:-8080}:80"
+    networks:
+      - backend
+      - local_ingress
+
+networks:
+  local_ingress:
+    driver: bridge
