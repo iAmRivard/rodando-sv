@@ -1,5 +1,5 @@
-import { FlagCheckered } from '@phosphor-icons/react';
-import { useEffect, useMemo, useState, type MutableRefObject } from 'react';
+import { CaretDown, FlagCheckered } from '@phosphor-icons/react';
+import { useEffect, useMemo, useRef, useState, type MutableRefObject } from 'react';
 import type { RaceParticipant, RaceState } from '../../shared/contracts';
 import { RACE_CONFIG, RACE_ROUTES } from '../../shared/world';
 
@@ -17,6 +17,10 @@ function formatDistance(distance: number): string {
     : `${Math.round(distance)} m`;
 }
 
+function formatDelta(timeMs: number): string {
+  return `${(Math.abs(timeMs) / 1_000).toFixed(2)} s`;
+}
+
 function sortedResults(participants: RaceParticipant[]): RaceParticipant[] {
   return participants
     .filter((entry) => entry.status === 'finished' || entry.status === 'dnf')
@@ -29,10 +33,17 @@ function sortedResults(participants: RaceParticipant[]): RaceParticipant[] {
     });
 }
 
+type RaceStateWithQueue = RaceState & {
+  heatCapacity?: number;
+  queuedPlayerIds?: string[];
+};
+
 interface RacePanelProps {
-  race: RaceState;
+  race: RaceStateWithQueue;
   selfId: string | null;
   serverClockOffsetRef: MutableRefObject<number>;
+  previousBest?: number | null;
+  bestTime?: number | null;
   onJoin: () => void;
   onLeave: () => void;
 }
@@ -41,11 +52,16 @@ export function RacePanel({
   race,
   selfId,
   serverClockOffsetRef,
+  previousBest,
+  bestTime,
   onJoin,
   onLeave,
 }: RacePanelProps) {
   const [now, setNow] = useState(() => Date.now());
   const [joining, setJoining] = useState(false);
+  const [expanded, setExpanded] = useState(() => race.status !== 'open');
+  const trackedRaceIdRef = useRef<string | null>(race.raceId);
+  const bestAtRaceStartRef = useRef<number | null>(previousBest ?? bestTime ?? null);
 
   useEffect(() => {
     const intervalId = window.setInterval(() => setNow(Date.now()), 250);
@@ -67,17 +83,62 @@ export function RacePanel({
     [race.participants, selfId],
   );
   const subscribed = Boolean(selfId && race.subscribedPlayerIds.includes(selfId));
+  const queuedPlayerIds = race.queuedPlayerIds ?? [];
+  const queuePosition = selfId ? queuedPlayerIds.indexOf(selfId) + 1 : 0;
+
+  useEffect(() => {
+    if (race.status !== 'open' || subscribed) {
+      setExpanded(true);
+    } else {
+      setExpanded(false);
+    }
+  }, [race.status, subscribed]);
+
+  useEffect(() => {
+    if (race.raceId && race.raceId !== trackedRaceIdRef.current) {
+      trackedRaceIdRef.current = race.raceId;
+      bestAtRaceStartRef.current = previousBest ?? bestTime ?? null;
+    } else if (race.status === 'open' && race.raceId === null) {
+      bestAtRaceStartRef.current = previousBest ?? bestTime ?? null;
+    }
+  }, [bestTime, previousBest, race.raceId, race.status]);
+
   const serverNow = now + serverClockOffsetRef.current;
   const gridLocked = race.gridLocksAt !== null && serverNow >= race.gridLocksAt;
+  const heatCapacity = race.heatCapacity ?? RACE_CONFIG.maxParticipants;
   const nextRoute = RACE_ROUTES.find((route) => route.id === race.nextRouteId);
   const results = useMemo(() => sortedResults(race.participants), [race.participants]);
+  const ownResult = useMemo(
+    () => results.find((entry) => entry.playerId === selfId),
+    [results, selfId],
+  );
   const visibleResults = useMemo(() => {
     const topThree = results.slice(0, 3);
-    const own = results.find((entry) => entry.playerId === selfId);
-    return own && !topThree.some((entry) => entry.playerId === own.playerId)
-      ? [...topThree, own]
+    return ownResult && !topThree.some((entry) => entry.playerId === ownResult.playerId)
+      ? [...topThree, ownResult]
       : topThree;
-  }, [results, selfId]);
+  }, [ownResult, results]);
+
+  const personalDelta = useMemo(() => {
+    if (!ownResult || ownResult.finishTimeMs === undefined) return null;
+    const baseline = previousBest ?? bestAtRaceStartRef.current;
+    if (baseline === null) return 'Primer tiempo guardado';
+    const delta = baseline - ownResult.finishTimeMs;
+    if (delta > 5) return `Mejoraste ${formatDelta(delta)}`;
+    if (Math.abs(delta) <= 5) return 'Igualaste tu mejor tiempo';
+    return `A ${formatDelta(delta)} de tu mejor`;
+  }, [ownResult, previousBest]);
+
+  let experienceState = 'Explorando';
+  if (race.status === 'results') {
+    experienceState = 'Resultados';
+  } else if (race.status === 'running' && participant && participant.status !== 'queued') {
+    experienceState = 'Corriendo';
+  } else if (participant && participant.status !== 'queued') {
+    experienceState = 'En parrilla';
+  } else if (subscribed) {
+    experienceState = queuePosition > 0 ? `En fila · #${queuePosition}` : 'En fila';
+  }
 
   const joinButton = (
     <button
@@ -103,11 +164,13 @@ export function RacePanel({
         <span>Prepará la salida</span>
       </div>
     ) : subscribed ? (
-      <p className="race-wait">Anotado para {nextRoute?.name ?? 'la próxima ruta'}.</p>
-    ) : !gridLocked && race.participants.length < RACE_CONFIG.maxParticipants ? (
+      <p className="race-wait">
+        {queuePosition > 0 ? `En fila #${queuePosition}. ` : ''}Entrás en {nextRoute?.name ?? 'la próxima ruta'}.
+      </p>
+    ) : !gridLocked && race.participants.length < heatCapacity ? (
       joinButton
     ) : (
-      <p className="race-wait">La parrilla cerró. Podés anotarte en la próxima apertura.</p>
+      <p className="race-wait">La parrilla cerró. Podés anotarte para la siguiente manga.</p>
     );
   } else if (race.status === 'running') {
     content = participant && participant.status !== 'queued' ? (
@@ -116,10 +179,12 @@ export function RacePanel({
         <span>Puertas {Math.min(participant.checkpoint, race.gates.length)}/{race.gates.length}</span>
       </div>
     ) : subscribed ? (
-      <p className="race-wait">Anotado para {nextRoute?.name ?? 'la próxima ruta'}.</p>
+      <p className="race-wait">
+        {queuePosition > 0 ? `En fila #${queuePosition}. ` : ''}Entrás en {nextRoute?.name ?? 'la próxima ruta'}.
+      </p>
     ) : (
       <>
-        <p className="race-wait">Esta salida ya comenzó. Entrás en la próxima.</p>
+        <p className="race-wait">Esta manga ya salió. Anotate para la siguiente.</p>
         {joinButton}
       </>
     );
@@ -139,6 +204,7 @@ export function RacePanel({
           })}
           {visibleResults.length === 0 && <li><span>Sin llegadas registradas</span></li>}
         </ol>
+        {personalDelta && <p className="race-personal-delta">{personalDelta}</p>}
         <p className="race-next">
           <span>{nextRoute?.name ?? 'Próxima ruta'}</span>
           <strong>Parrilla en {nextGridSeconds} s</strong>
@@ -148,30 +214,72 @@ export function RacePanel({
     );
   } else if (subscribed) {
     content = participant ? (
-      <p className="race-wait">En parrilla. La serie continuará automáticamente.</p>
+      <p className="race-wait">En parrilla. Las carreras continúan automáticamente.</p>
     ) : (
-      <p className="race-wait">Anotado para la próxima salida.</p>
+      <p className="race-wait">
+        {queuePosition > 0 ? `En fila #${queuePosition}. ` : ''}Te avisamos cuando se arme la parrilla.
+      </p>
     );
   } else if (!gridLocked) {
-    content = joinButton;
-  } else if (gridLocked) {
+    content = (
+      <>
+        <p className="race-wait">Mangas rápidas de hasta {heatCapacity}. Podés volver al paseo cuando querás.</p>
+        {joinButton}
+      </>
+    );
+  } else {
     content = <p className="race-wait">Parrilla cerrada. Esperá la siguiente ruta.</p>;
   }
 
+  const canCollapse = race.status === 'open' && !subscribed;
+  const panelHeading = (
+    <>
+      <FlagCheckered size={19} weight="fill" aria-hidden="true" />
+      <span className="race-panel__heading">
+        <strong>Carreras</strong>
+        <small>{experienceState}</small>
+      </span>
+      {canCollapse && (
+        <CaretDown className="race-panel__caret" size={17} weight="bold" aria-hidden="true" />
+      )}
+    </>
+  );
+
   return (
-    <aside className="race-panel" data-testid="race-panel" data-race-state={race.status}>
-      <div className="race-panel__title">
-        <FlagCheckered size={19} weight="fill" aria-hidden="true" />
-        <div>
-          <strong>{race.routeName}</strong>
-          <span>Ronda {race.roundNumber} · {formatDistance(race.routeLengthMeters)}</span>
-        </div>
-      </div>
-      {content}
-      {subscribed && (
-        <button className="race-series-leave" type="button" data-testid="race-leave" onClick={onLeave}>
-          Salir de la serie
+    <aside
+      className={`race-panel${expanded ? ' is-expanded' : ' is-collapsed'}`}
+      data-testid="race-panel"
+      data-race-state={race.status}
+    >
+      {canCollapse ? (
+        <button
+          className="race-panel__toggle race-panel__toggle--interactive"
+          type="button"
+          aria-expanded={expanded}
+          aria-controls="race-panel-content"
+          onClick={() => setExpanded((value) => !value)}
+        >
+          {panelHeading}
         </button>
+      ) : (
+        <div className="race-panel__toggle race-panel__toggle--static">
+          {panelHeading}
+        </div>
+      )}
+
+      {expanded && (
+        <div id="race-panel-content" className="race-panel__content">
+          <div className="race-panel__route">
+            <strong>{race.routeName}</strong>
+            <span>Ronda {race.roundNumber} · {formatDistance(race.routeLengthMeters)}</span>
+          </div>
+          {content}
+          {subscribed && (
+            <button className="race-series-leave" type="button" data-testid="race-leave" onClick={onLeave}>
+              Volver al paseo
+            </button>
+          )}
+        </div>
       )}
     </aside>
   );

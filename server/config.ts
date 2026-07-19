@@ -1,11 +1,11 @@
-import { RACE_CONFIG, ROOM_CAPACITY, WORLD_ID } from '../shared/world.js';
+import { LOBBY_CAPACITY, RACE_CONFIG, WORLD_ID } from '../shared/world.js';
 
 export interface ServerConfig {
   port: number;
   publicOrigin: string | null;
   worldId: string;
   maxPlayers: number;
-  roomCapacity: number;
+  lobbyCapacity: number;
   snapshotHz: number;
   resumeTtlMs: number;
   logLevel: 'silent' | 'error' | 'warn' | 'info' | 'debug';
@@ -34,9 +34,9 @@ function integerFromEnv(
 export function loadServerConfig(env: NodeJS.ProcessEnv = process.env): ServerConfig {
   const requestedLevel = env.LOG_LEVEL as ServerConfig['logLevel'] | undefined;
   const maxPlayers = integerFromEnv(env.MAX_PLAYERS, 32, 1, 1_000);
-  const roomCapacity = Math.min(
+  const lobbyCapacity = Math.min(
     maxPlayers,
-    integerFromEnv(env.ROOM_CAPACITY, ROOM_CAPACITY, 1, ROOM_CAPACITY),
+    integerFromEnv(env.LOBBY_CAPACITY, LOBBY_CAPACITY, 1, LOBBY_CAPACITY),
   );
 
   return {
@@ -44,7 +44,7 @@ export function loadServerConfig(env: NodeJS.ProcessEnv = process.env): ServerCo
     publicOrigin: env.PUBLIC_ORIGIN?.trim() || null,
     worldId: env.WORLD_ID?.trim() || WORLD_ID,
     maxPlayers,
-    roomCapacity,
+    lobbyCapacity,
     snapshotHz: integerFromEnv(env.SNAPSHOT_HZ, 10, 1, 30),
     resumeTtlMs: integerFromEnv(env.RESUME_TTL_MS, 20_000, 1_000, 300_000),
     logLevel: requestedLevel && LOG_LEVELS.has(requestedLevel) ? requestedLevel : 'info',

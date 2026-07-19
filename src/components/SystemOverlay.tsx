@@ -23,14 +23,14 @@ export function SystemOverlay({
     return (
       <div className="blocking-state" role="alert">
         <WifiSlash size={30} weight="fill" aria-hidden="true" />
-        <h2>Sala no disponible</h2>
+        <h2>Paseo no disponible</h2>
         <p>
           {systemError.code === 'ROOM_FULL'
-            ? 'La sala de la invitación ya está llena.'
-            : 'La invitación ya no corresponde a una sala activa.'}
+            ? 'El paseo de la invitación ya está lleno.'
+            : 'La invitación ya no corresponde a un paseo activo.'}
         </p>
         <div className="blocking-state__actions">
-          <button type="button" onClick={onJoinPublicRoom}>Entrar a otra sala pública</button>
+          <button type="button" onClick={onJoinPublicRoom}>Entrar a otro paseo público</button>
           <button type="button" className="text-button" onClick={onLeave}>Volver</button>
         </div>
       </div>

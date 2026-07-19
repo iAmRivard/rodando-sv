@@ -67,6 +67,20 @@ describe('profile sanitation', () => {
         device: 'desktop',
       }),
     ).toBeNull();
+    expect(
+      parseClientMetric({
+        name: 'session-depth',
+        milestone: '5m',
+        device: 'mobile',
+      }),
+    ).toEqual({ name: 'session-depth', milestone: '5m', device: 'mobile' });
+    expect(
+      parseClientMetric({
+        name: 'session-depth',
+        milestone: '30m',
+        device: 'mobile',
+      }),
+    ).toBeNull();
   });
 });
 
@@ -125,7 +139,7 @@ describe('movement validation', () => {
         longitude: farLongitude,
         latitude: farLatitude,
         heading: 90,
-        speed: 26,
+        speed: 34,
         clientTime: 1_100,
       },
       1_100,
@@ -169,7 +183,7 @@ describe('movement validation', () => {
         longitude: baseSnapshot.longitude,
         latitude: baseSnapshot.latitude,
         heading: 0,
-        speed: 27,
+        speed: 35,
         clientTime: 1_100,
       },
       1_100,
@@ -198,7 +212,7 @@ describe('movement validation', () => {
           longitude: coordinate[0],
           latitude: coordinate[1],
           heading: 90,
-          speed: 26,
+          speed: 34,
           clientTime: now,
         },
         now,
@@ -211,8 +225,8 @@ describe('movement validation', () => {
       acceptedDistance += 5;
     }
 
-    expect(acceptedDistance).toBeLessThanOrEqual(265);
-    expect(acceptedDistance).toBeGreaterThan(240);
+    expect(acceptedDistance).toBeLessThanOrEqual(345);
+    expect(acceptedDistance).toBeGreaterThan(320);
   });
 });
 
@@ -234,12 +248,12 @@ describe('server limits', () => {
       LOG_LEVEL: 'verbose',
     });
     expect(config.maxPlayers).toBe(32);
-    expect(config.roomCapacity).toBe(12);
+    expect(config.lobbyCapacity).toBe(32);
     expect(config.snapshotHz).toBe(10);
     expect(config.resumeTtlMs).toBe(20_000);
     expect(config.logLevel).toBe('info');
 
-    const constrained = loadServerConfig({ MAX_PLAYERS: '4', ROOM_CAPACITY: '12' });
-    expect(constrained.roomCapacity).toBe(4);
+    const constrained = loadServerConfig({ MAX_PLAYERS: '4', LOBBY_CAPACITY: '32' });
+    expect(constrained.lobbyCapacity).toBe(4);
   });
 });

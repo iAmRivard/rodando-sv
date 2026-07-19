@@ -5,7 +5,7 @@ import {
   SpeakerHigh,
   UsersThree,
 } from '@phosphor-icons/react';
-import { useEffect, useRef, type MutableRefObject } from 'react';
+import { useEffect, useRef, useState, type MutableRefObject } from 'react';
 import type { VehicleState } from '../game/movement';
 
 function formatBest(timeMs: number | null): string {
@@ -40,8 +40,8 @@ function SpeedReadout({ stateRef }: { stateRef: MutableRefObject<VehicleState> }
 interface GameHudProps {
   stateRef: MutableRefObject<VehicleState>;
   onlineCount: number;
-  roomCapacity: number;
-  roomCode: string;
+  roomCapacity?: number;
+  roomCode?: string;
   routeName: string;
   bestTime: number | null;
   connected: boolean;
@@ -55,8 +55,6 @@ interface GameHudProps {
 export function GameHud({
   stateRef,
   onlineCount,
-  roomCapacity,
-  roomCode,
   routeName,
   bestTime,
   connected,
@@ -66,6 +64,29 @@ export function GameHud({
   onRecenter,
   onLeave,
 }: GameHudProps) {
+  const [showJoystickHint, setShowJoystickHint] = useState(false);
+
+  useEffect(() => {
+    if (!connected) {
+      setShowJoystickHint(false);
+      return undefined;
+    }
+    const mobileQuery = window.matchMedia('(pointer: coarse), (max-width: 760px)');
+    if (!mobileQuery.matches) return undefined;
+
+    const storageKey = 'rodando:joystick-direction-hint:v1';
+    try {
+      if (window.localStorage.getItem(storageKey)) return undefined;
+      window.localStorage.setItem(storageKey, 'seen');
+    } catch {
+      // Storage can be unavailable in private browsing; the hint still remains useful.
+    }
+
+    setShowJoystickHint(true);
+    const timeoutId = window.setTimeout(() => setShowJoystickHint(false), 6_200);
+    return () => window.clearTimeout(timeoutId);
+  }, [connected]);
+
   return (
     <div className="game-hud">
       <div className="hud-top-left">
@@ -80,14 +101,8 @@ export function GameHud({
         <div className="presence-count" data-testid="player-count" aria-live="polite">
           <span className={`semantic-status${connected ? ' is-online' : ''}`} aria-hidden="true" />
           <UsersThree size={18} weight="bold" aria-hidden="true" />
-          <span>{onlineCount}/{roomCapacity}</span>
+          <span>{onlineCount} rodando</span>
         </div>
-        {roomCode && (
-          <div className="room-badge desktop-only" data-testid="room-code">
-            <small>Sala</small>
-            <strong>{roomCode}</strong>
-          </div>
-        )}
         <div className="personal-best" title={routeName}>
           <small>Tu mejor</small>
           <strong>{formatBest(bestTime)}</strong>
@@ -96,7 +111,7 @@ export function GameHud({
           <SpeakerHigh size={20} weight="fill" aria-hidden="true" />
         </button>
         <div className="hud-action-wrap">
-          <button className="hud-icon-button" type="button" onClick={onInvite} aria-label="Invitar a la sala">
+          <button className="hud-icon-button" type="button" onClick={onInvite} aria-label="Invitar al paseo">
             <ShareNetwork size={20} weight="bold" aria-hidden="true" />
           </button>
           {shareNotice && <span className="share-feedback" role="status">{shareNotice}</span>}
@@ -115,6 +130,13 @@ export function GameHud({
         <span><kbd>H</kbd> bocina</span>
         <span><kbd>1 a 4</kbd> señales</span>
       </div>
+
+      {showJoystickHint && (
+        <div className="joystick-direction-hint" role="status" data-testid="joystick-direction-hint">
+          <span aria-hidden="true">↗</span>
+          <strong>Mové el joystick hacia donde querés ir</strong>
+        </div>
+      )}
     </div>
   );
 }

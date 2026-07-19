@@ -6,13 +6,15 @@ import {
   X,
 } from '@phosphor-icons/react';
 import {
+  useEffect,
   useRef,
   useState,
   type MutableRefObject,
   type PointerEvent as ReactPointerEvent,
 } from 'react';
 import type { SocialAction } from '../../shared/contracts';
-import type { DriveInput } from '../game/movement';
+import { screenVectorToDriveInput } from '../game/controls';
+import { idleDriveInput, type DriveInput } from '../game/movement';
 import { QUICK_MESSAGES } from '../game/social';
 
 interface MobileControlsProps {
@@ -35,9 +37,16 @@ export function MobileControls({
 
   const resetJoystick = () => {
     pointerRef.current = null;
-    inputRef.current = { ...inputRef.current, throttle: 0, steering: 0 };
+    inputRef.current = { ...idleDriveInput(), brake: inputRef.current.brake };
     if (knobRef.current) knobRef.current.style.transform = 'translate3d(0, 0, 0)';
   };
+
+  useEffect(() => {
+    if (!disabled) return;
+    pointerRef.current = null;
+    inputRef.current = idleDriveInput();
+    if (knobRef.current) knobRef.current.style.transform = 'translate3d(0, 0, 0)';
+  }, [disabled, inputRef]);
 
   const updateJoystick = (event: ReactPointerEvent<HTMLDivElement>) => {
     const base = baseRef.current;
@@ -52,12 +61,13 @@ export function MobileControls({
       x /= length;
       y /= length;
     }
-    inputRef.current = { ...inputRef.current, steering: x, throttle: -y };
+    inputRef.current = screenVectorToDriveInput(x, y, inputRef.current.brake);
     knob.style.transform = `translate3d(${x * radius}px, ${y * radius}px, 0)`;
   };
 
   const onPointerDown = (event: ReactPointerEvent<HTMLDivElement>) => {
     if (disabled) return;
+    event.preventDefault();
     pointerRef.current = event.pointerId;
     event.currentTarget.setPointerCapture(event.pointerId);
     updateJoystick(event);

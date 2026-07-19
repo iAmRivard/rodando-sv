@@ -9,13 +9,19 @@ import type {
   RaceParticipantStatus,
   RaceRouteId,
   RaceState,
+  SessionDepthMilestone,
   ServerToClientEvents,
   SocialAction,
   SocialSignal,
   WorldJoined,
   WorldJoinRequest,
 } from '../../shared/contracts';
-import { RACE_CONFIG, RACE_ROUTES } from '../../shared/world';
+import {
+  LOBBY_CAPACITY,
+  MAX_PLAYER_SPEED_MPS,
+  RACE_CONFIG,
+  RACE_ROUTES,
+} from '../../shared/world';
 import { GameHud } from '../components/GameHud';
 import { MobileControls } from '../components/MobileControls';
 import { OffscreenIndicators } from '../components/OffscreenIndicators';
@@ -67,7 +73,9 @@ const INITIAL_RACE: RaceState = {
   roundNumber: 1,
   raceId: null,
   status: 'open',
+  heatCapacity: RACE_CONFIG.maxParticipants,
   participants: [],
+  queuedPlayerIds: [],
   gates: firstRoute.gates,
   startsAt: null,
   gridLocksAt: null,
@@ -101,7 +109,14 @@ interface CheckpointFeedback {
 
 type ClientMetricInput =
   | { name: 'map-ready' | 'first-drive'; bucket: ClientMetricBucket }
-  | { name: 'invite-shared' };
+  | { name: 'invite-shared' }
+  | { name: 'session-depth'; milestone: SessionDepthMilestone };
+
+function clientMetricKey(metric: ClientMetric | ClientMetricInput): string {
+  return metric.name === 'session-depth'
+    ? `${metric.name}:${metric.milestone}`
+    : metric.name;
+}
 
 function stateFromJoined(payload: WorldJoined): VehicleState {
   const ownSnapshot = payload.players.find((player) => player.playerId === payload.selfId);
@@ -189,8 +204,9 @@ export default function GameView({
     ghost: loadRouteGhost(INITIAL_RACE.routeId),
   });
   const metricStartedAtRef = useRef(performance.now());
-  const sentMetricsRef = useRef(new Set<ClientMetric['name']>());
-  const pendingMetricsRef = useRef(new Map<ClientMetric['name'], ClientMetric>());
+  const activeSessionMsRef = useRef(0);
+  const sentMetricsRef = useRef(new Set<string>());
+  const pendingMetricsRef = useRef(new Map<string, ClientMetric>());
   const firstDriveRecordedRef = useRef(false);
   const lastHornAtRef = useRef(Number.NEGATIVE_INFINITY);
   const lastQuickMessageAtRef = useRef(Number.NEGATIVE_INFINITY);
@@ -201,7 +217,7 @@ export default function GameView({
   const [selfId, setSelfId] = useState<string | null>(null);
   const [onlineCount, setOnlineCount] = useState(0);
   const [roomCode, setRoomCode] = useState(activeRoomCodeRef.current ?? '');
-  const [roomCapacity, setRoomCapacity] = useState(12);
+  const [roomCapacity, setRoomCapacity] = useState(LOBBY_CAPACITY);
   const [race, setRace] = useState<RaceState>(INITIAL_RACE);
   const [bestTime, setBestTime] = useState<number | null>(() => loadBestTime(INITIAL_RACE.routeId));
   const [offscreenPlayers, setOffscreenPlayers] = useState<OffscreenPlayer[]>([]);
@@ -226,19 +242,54 @@ export default function GameView({
   canDriveRef.current = canDrive;
 
   const queueMetric = useCallback((metric: ClientMetricInput) => {
-    if (sentMetricsRef.current.has(metric.name)) return;
+    const key = clientMetricKey(metric);
+    if (sentMetricsRef.current.has(key)) return;
     const payload: ClientMetric = metric.name === 'invite-shared'
       ? { name: metric.name, device: deviceKind() }
-      : { name: metric.name, bucket: metric.bucket, device: deviceKind() };
+      : metric.name === 'session-depth'
+        ? { name: metric.name, milestone: metric.milestone, device: deviceKind() }
+        : { name: metric.name, bucket: metric.bucket, device: deviceKind() };
     const socket = socketRef.current;
     if (socket?.connected && selfIdRef.current && joinedRef.current) {
       socket.emit('client:metric', payload);
-      sentMetricsRef.current.add(payload.name);
-      pendingMetricsRef.current.delete(payload.name);
+      sentMetricsRef.current.add(key);
+      pendingMetricsRef.current.delete(key);
     } else {
-      pendingMetricsRef.current.set(payload.name, payload);
+      pendingMetricsRef.current.set(key, payload);
     }
   }, []);
+
+  useEffect(() => {
+    if (connection !== 'connected') return undefined;
+    const milestones: Array<[SessionDepthMilestone, number]> = [
+      ['2m', 2 * 60_000],
+      ['5m', 5 * 60_000],
+      ['10m', 10 * 60_000],
+    ];
+    let lastSampleAt = performance.now();
+    const sampleActiveTime = () => {
+      const now = performance.now();
+      const elapsed = Math.min(Math.max(now - lastSampleAt, 0), 1_500);
+      lastSampleAt = now;
+      if (document.visibilityState !== 'visible') return;
+      activeSessionMsRef.current += elapsed;
+      milestones.forEach(([milestone, threshold]) => {
+        if (activeSessionMsRef.current >= threshold) {
+          queueMetric({ name: 'session-depth', milestone });
+        }
+      });
+    };
+    const resetSampleClock = () => {
+      lastSampleAt = performance.now();
+    };
+    const intervalId = window.setInterval(sampleActiveTime, 1_000);
+    document.addEventListener('visibilitychange', resetSampleClock);
+    return () => {
+      sampleActiveTime();
+      window.clearInterval(intervalId);
+      document.removeEventListener('visibilitychange', resetSampleClock);
+    };
+  }, [connection, queueMetric]);
 
   const showCheckpointFeedback = useCallback((title: string, detail: string) => {
     if (feedbackTimerRef.current !== undefined) window.clearTimeout(feedbackTimerRef.current);
@@ -288,11 +339,19 @@ export default function GameView({
       const previousSpeed = localStateRef.current.speed;
       gameAudio.updateBrake(input.brake, previousSpeed);
       localStateRef.current = stepVehicle(localStateRef.current, input, deltaSeconds);
-      const speedRatio = Math.min(Math.abs(localStateRef.current.speed) / 26, 1);
+      const speedRatio = Math.min(
+        Math.abs(localStateRef.current.speed) / MAX_PLAYER_SPEED_MPS,
+        1,
+      );
+      const touchDirectionChange = input.desiredHeading === undefined
+        ? 0
+        : Math.abs(
+            ((input.desiredHeading - localStateRef.current.heading + 540) % 360) - 180,
+          );
       driveFeedbackRef.current = {
         speedRatio,
-        skidding: Math.abs(localStateRef.current.speed) > 7
-          && (input.brake || Math.abs(input.steering) > 0.72),
+        skidding: speedRatio > 0.27
+          && (input.brake || Math.abs(input.steering) > 0.72 || touchDirectionChange > 35),
       };
       gameAudio.updateEngine(localStateRef.current.speed);
 
@@ -398,7 +457,7 @@ export default function GameView({
       replaceRoomCodeInUrl(payload.roomCode);
       saveSession(payload.resumeToken, payload.roomCode);
       if (fallbackFromRoomRef.current) {
-        setRoomNotice(`Entraste a la sala pública ${payload.roomCode}.`);
+        setRoomNotice('Entraste a otro paseo público.');
         if (noticeTimerRef.current !== undefined) window.clearTimeout(noticeTimerRef.current);
         noticeTimerRef.current = window.setTimeout(() => setRoomNotice(''), 5_500);
       }
@@ -421,10 +480,10 @@ export default function GameView({
       };
       setConnection('connected');
       setSystemError(null);
-      pendingMetricsRef.current.forEach((metric) => {
-        if (sentMetricsRef.current.has(metric.name)) return;
+      pendingMetricsRef.current.forEach((metric, key) => {
+        if (sentMetricsRef.current.has(key)) return;
         socket.emit('client:metric', metric);
-        sentMetricsRef.current.add(metric.name);
+        sentMetricsRef.current.add(key);
       });
       pendingMetricsRef.current.clear();
     };
@@ -664,7 +723,7 @@ export default function GameView({
     const url = roomInviteUrl(roomCode);
     const shareData = {
       title: 'Rodando SV',
-      text: `Entrá a mi sala ${roomCode} en Rodando SV.`,
+      text: 'Entrá a rodar conmigo en Rodando SV.',
       url,
     };
     if (deviceKind() === 'mobile' && navigator.share) {
@@ -733,6 +792,7 @@ export default function GameView({
         race={race}
         selfId={selfId}
         serverClockOffsetRef={serverClockOffsetRef}
+        bestTime={loadBestTime(race.routeId)}
         onJoin={() => socketRef.current?.emit('race:join')}
         onLeave={() => socketRef.current?.emit('race:leave')}
       />

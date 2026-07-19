@@ -15,8 +15,10 @@ import {
   toRadians,
 } from '../shared/geo.js';
 import {
+  LOBBY_CAPACITY,
   RACE_CONFIG,
   RACE_GATES,
+  RACE_HEAT_CAPACITY,
   RACE_ROUTES,
   type RaceRouteDefinition,
 } from '../shared/world.js';
@@ -31,6 +33,9 @@ export interface RaceManagerOptions {
   routes?: readonly RaceRouteDefinition[];
   gates?: readonly RaceGate[];
   timing?: Partial<RaceTiming>;
+  maxSubscribers?: number;
+  heatCapacity?: number;
+  /** @deprecated Use heatCapacity. */
   maxParticipants?: number;
   corridorToleranceMeters?: number;
   gridLockLeadMs?: number;
@@ -171,7 +176,8 @@ export function distanceToRaceCorridorMeters(
 
 export class RaceManager {
   readonly timing: RaceTiming;
-  readonly maxParticipants: number;
+  readonly maxSubscribers: number;
+  readonly heatCapacity: number;
   readonly gridLockLeadMs: number;
 
   private readonly routes: RaceRouteDefinition[];
@@ -223,7 +229,16 @@ export class RaceManager {
       timeLimitMs: options.timing?.timeLimitMs ?? RACE_CONFIG.timeLimitMs,
       resultsMs: options.timing?.resultsMs ?? RACE_CONFIG.resultsMs,
     };
-    this.maxParticipants = options.maxParticipants ?? RACE_CONFIG.maxParticipants;
+    this.heatCapacity = Math.max(
+      1,
+      Math.trunc(
+        options.heatCapacity ?? options.maxParticipants ?? RACE_HEAT_CAPACITY,
+      ),
+    );
+    this.maxSubscribers = Math.max(
+      this.heatCapacity,
+      Math.trunc(options.maxSubscribers ?? LOBBY_CAPACITY),
+    );
     this.gridLockLeadMs = Math.max(
       0,
       options.gridLockLeadMs ?? RACE_CONFIG.gridLockLeadMs,
@@ -268,7 +283,9 @@ export class RaceManager {
       roundNumber: this.roundNumber,
       raceId: this.raceId,
       status: this.status,
-      participants: [...this.current, ...this.queued].map(cloneParticipant),
+      heatCapacity: this.heatCapacity,
+      participants: this.current.map(cloneParticipant),
+      queuedPlayerIds: this.queued.map((participant) => participant.playerId),
       gates: route.gates.map((gate) => ({
         ...gate,
         center: [...gate.center] as [number, number],
@@ -283,7 +300,7 @@ export class RaceManager {
   }
 
   getReadyGridPlacements(): Array<RaceGridPlacement & { playerId: string }> {
-    const grid = createRaceGrid(this.gates, this.maxParticipants);
+    const grid = createRaceGrid(this.gates, this.heatCapacity);
     return this.current
       .filter((participant) => participant.status === 'ready')
       .map((participant) => ({
@@ -297,7 +314,7 @@ export class RaceManager {
       this.onPlayerAvailable(player, now);
       return 'already';
     }
-    if (this.subscribed.size >= this.maxParticipants) return 'full';
+    if (this.subscribed.size >= this.maxSubscribers) return 'full';
     this.subscribed.add(player.playerId);
     this.enroll(player, now);
     this.touch();
@@ -308,8 +325,54 @@ export class RaceManager {
     if (!this.subscribed.has(player.playerId)) return false;
     const participant = this.findParticipant(player.playerId);
     if (participant) {
-      if (participant.nickname === player.nickname) return false;
-      participant.nickname = player.nickname;
+      let changed = false;
+      if (participant.nickname !== player.nickname) {
+        participant.nickname = player.nickname;
+        changed = true;
+      }
+      if (this.status === 'open') {
+        const queuedIndex = this.queued.findIndex(
+          (entry) => entry.playerId === player.playerId,
+        );
+        if (queuedIndex >= 0) {
+          const [available] = this.queued.splice(queuedIndex, 1);
+          this.reorder(this.queued);
+          this.current = [
+            {
+              ...available!,
+              gridPosition: 1,
+              checkpoint: 0,
+              status: 'ready',
+              finishTimeMs: undefined,
+            },
+          ];
+          this.beginCountdown(now);
+          changed = true;
+        }
+      } else if (
+        this.status === 'countdown' &&
+        this.gridLocksAt !== null &&
+        now < this.gridLocksAt &&
+        this.current.length < this.heatCapacity
+      ) {
+        const queuedIndex = this.queued.findIndex(
+          (entry) => entry.playerId === player.playerId,
+        );
+        if (queuedIndex >= 0) {
+          const [available] = this.queued.splice(queuedIndex, 1);
+          this.current.push({
+            ...available!,
+            nickname: player.nickname,
+            gridPosition: this.current.length + 1,
+            checkpoint: 0,
+            status: 'ready',
+            finishTimeMs: undefined,
+          });
+          this.reorder(this.queued);
+          changed = true;
+        }
+      }
+      if (!changed) return false;
       this.touch();
       return true;
     }
@@ -329,10 +392,18 @@ export class RaceManager {
 
     const currentIndex = this.current.findIndex((entry) => entry.playerId === playerId);
     if (currentIndex >= 0) {
-      if (this.status === 'countdown' || this.status === 'open') {
+      if (this.status === 'countdown') {
+        const gridLocked = this.gridLocksAt !== null && now >= this.gridLocksAt;
+        this.current.splice(currentIndex, 1);
+        if (!gridLocked) this.reorder(this.current);
+        if (this.current.length === 0) {
+          this.promoteQueuedOrOpen(now);
+        } else if (!gridLocked) {
+          this.fillCountdownFromQueue();
+        }
+      } else if (this.status === 'open') {
         this.current.splice(currentIndex, 1);
         this.reorder(this.current);
-        if (this.current.length === 0) this.resetToOpen();
       } else if (this.status === 'running') {
         this.current[currentIndex]!.status = 'dnf';
         this.offCorridorSince.delete(playerId);
@@ -394,7 +465,11 @@ export class RaceManager {
     return true;
   }
 
-  advance(now: number, players: ReadonlyMap<string, PublicPlayer>): boolean {
+  advance(
+    now: number,
+    players: ReadonlyMap<string, PublicPlayer>,
+    reservedPlayerIds: ReadonlySet<string> = new Set(),
+  ): boolean {
     const previousRevision = this.revision;
     if (
       this.status === 'countdown' &&
@@ -411,13 +486,22 @@ export class RaceManager {
     }
 
     if (this.status === 'countdown' && this.startsAt !== null && now >= this.startsAt) {
-      this.current = this.current.filter((participant) => players.has(participant.playerId));
+      const unavailable = this.current.filter(
+        (participant) =>
+          !players.has(participant.playerId) &&
+          !reservedPlayerIds.has(participant.playerId),
+      );
+      this.current = this.current.filter(
+        (participant) =>
+          players.has(participant.playerId) || reservedPlayerIds.has(participant.playerId),
+      );
+      this.prependToQueue(unavailable);
       if (this.current.length === 0) {
         const hasActiveSubscriber = [...this.subscribed].some((playerId) =>
           players.has(playerId),
         );
-        if (hasActiveSubscriber) this.startSubscribedRaceOrOpen(now, players);
-        else this.resetToOpen();
+        if (hasActiveSubscriber) this.startNextHeatOrOpen(now, players);
+        else this.openWithoutHeat();
         this.touch();
         return this.revision !== previousRevision;
       }
@@ -431,6 +515,10 @@ export class RaceManager {
           distanceMeters([player.longitude, player.latitude], this.gates[0]!.center) <=
             this.gates[0]!.radiusMeters
         ) {
+          participant.status = 'racing';
+          participant.checkpoint = 1;
+        } else if (reservedPlayerIds.has(participant.playerId)) {
+          // Su plaza sigue reservada durante el TTL; al reanudar vuelve a esta manga.
           participant.status = 'racing';
           participant.checkpoint = 1;
         } else {
@@ -451,7 +539,7 @@ export class RaceManager {
 
     if (this.status === 'results' && this.resultsUntil !== null && now >= this.resultsUntil) {
       this.rotateRoute();
-      this.startSubscribedRaceOrOpen(now, players);
+      this.startNextHeatOrOpen(now, players);
       this.touch();
     }
     return this.revision !== previousRevision;
@@ -481,12 +569,17 @@ export class RaceManager {
       this.status === 'countdown' &&
       this.gridLocksAt !== null &&
       now < this.gridLocksAt &&
-      this.current.length < this.maxParticipants;
+      this.current.length < this.heatCapacity;
 
-    if (this.status === 'open' || canEnterCountdown) {
+    if (this.status === 'open') {
+      this.current = [participant];
+      this.beginCountdown(now);
+      return;
+    }
+
+    if (canEnterCountdown) {
       participant.gridPosition = this.current.length + 1;
       this.current.push(participant);
-      if (this.status === 'open') this.beginCountdown(now);
       return;
     }
 
@@ -531,31 +624,112 @@ export class RaceManager {
     this.routeIndex = (this.routeIndex + 1) % this.routes.length;
   }
 
-  private startSubscribedRaceOrOpen(
+  private startNextHeatOrOpen(
     now: number,
     players: ReadonlyMap<string, PublicPlayer>,
   ): void {
-    this.current = [...this.subscribed]
-      .map((playerId) => players.get(playerId))
-      .filter((player): player is PublicPlayer => player !== undefined)
-      .slice(0, this.maxParticipants)
-      .map((player, index) => ({
-        playerId: player.playerId,
-        nickname: player.nickname,
-        gridPosition: index + 1,
+    const represented = new Set<string>();
+    const rotation: RaceParticipant[] = [];
+    const append = (participant: RaceParticipant): void => {
+      if (!this.subscribed.has(participant.playerId) || represented.has(participant.playerId)) {
+        return;
+      }
+      represented.add(participant.playerId);
+      rotation.push({
+        ...participant,
+        gridPosition: rotation.length + 1,
         checkpoint: 0,
-        status: 'ready' as const,
-      }));
+        status: 'queued',
+        finishTimeMs: undefined,
+      });
+    };
+
+    // Esperantes conservan prioridad; quienes acaban de correr vuelven al final.
+    this.queued.forEach(append);
+    this.current.forEach(append);
+    for (const playerId of this.subscribed) {
+      if (represented.has(playerId)) continue;
+      const player = players.get(playerId);
+      if (!player) continue;
+      append({
+        playerId,
+        nickname: player.nickname,
+        gridPosition: rotation.length + 1,
+        checkpoint: 0,
+        status: 'queued',
+      });
+    }
+
+    this.current = [];
     this.queued = [];
+    for (const participant of rotation) {
+      const player = players.get(participant.playerId);
+      if (player && this.current.length < this.heatCapacity) {
+        this.current.push({
+          playerId: participant.playerId,
+          nickname: player.nickname,
+          gridPosition: this.current.length + 1,
+          checkpoint: 0,
+          status: 'ready',
+        });
+      } else {
+        participant.gridPosition = this.queued.length + 1;
+        this.queued.push(participant);
+      }
+    }
     if (this.current.length > 0) this.beginCountdown(now);
-    else this.resetToOpen();
+    else this.openWithoutHeat();
   }
 
-  private resetToOpen(): void {
+  private promoteQueuedOrOpen(now: number): void {
+    const promoted = this.queued.splice(0, this.heatCapacity);
+    this.current = promoted.map((participant, index) => ({
+      ...participant,
+      gridPosition: index + 1,
+      checkpoint: 0,
+      status: 'ready',
+      finishTimeMs: undefined,
+    }));
+    this.reorder(this.queued);
+    if (this.current.length > 0) this.beginCountdown(now);
+    else this.openWithoutHeat();
+  }
+
+  private fillCountdownFromQueue(): void {
+    while (this.current.length < this.heatCapacity && this.queued.length > 0) {
+      const participant = this.queued.shift()!;
+      this.current.push({
+        ...participant,
+        gridPosition: this.current.length + 1,
+        checkpoint: 0,
+        status: 'ready',
+        finishTimeMs: undefined,
+      });
+    }
+    this.reorder(this.queued);
+  }
+
+  private prependToQueue(participants: RaceParticipant[]): void {
+    const queuedIds = new Set(this.queued.map((participant) => participant.playerId));
+    const additions = participants
+      .filter(
+        (participant) =>
+          this.subscribed.has(participant.playerId) && !queuedIds.has(participant.playerId),
+      )
+      .map((participant) => ({
+        ...participant,
+        checkpoint: 0,
+        status: 'queued' as const,
+        finishTimeMs: undefined,
+      }));
+    this.queued = [...additions, ...this.queued];
+    this.reorder(this.queued);
+  }
+
+  private openWithoutHeat(): void {
     this.status = 'open';
     this.raceId = null;
     this.current = [];
-    this.queued = [];
     this.startsAt = null;
     this.gridLocksAt = null;
     this.deadlineAt = null;

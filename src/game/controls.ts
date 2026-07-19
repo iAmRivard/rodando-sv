@@ -1,5 +1,32 @@
 import type { MutableRefObject } from 'react';
+import { normalizeHeading } from '../../shared/geo';
 import type { DriveInput } from './movement';
+
+export const JOYSTICK_DEADZONE = 0.14;
+
+function clamp(value: number, minimum: number, maximum: number): number {
+  return Math.min(Math.max(value, minimum), maximum);
+}
+
+/** Converts a normalized screen vector (positive y is down) into north-up driving. */
+export function screenVectorToDriveInput(
+  x: number,
+  y: number,
+  brake = false,
+): DriveInput {
+  const length = Math.min(Math.hypot(x, y), 1);
+  if (!Number.isFinite(length) || length <= JOYSTICK_DEADZONE) {
+    return { throttle: 0, steering: 0, brake };
+  }
+
+  const magnitude = clamp(
+    (length - JOYSTICK_DEADZONE) / (1 - JOYSTICK_DEADZONE),
+    0,
+    1,
+  );
+  const desiredHeading = normalizeHeading((Math.atan2(x, -y) * 180) / Math.PI);
+  return { throttle: magnitude, steering: 0, brake, desiredHeading };
+}
 
 export interface ControlSources {
   keyboard: MutableRefObject<DriveInput>;
@@ -9,6 +36,14 @@ export interface ControlSources {
 export function mergeDriveInputs(sources: ControlSources): DriveInput {
   const keyboard = sources.keyboard.current;
   const touch = sources.touch.current;
+  if (touch.desiredHeading !== undefined && touch.throttle > 0) {
+    return {
+      throttle: touch.throttle,
+      steering: 0,
+      brake: keyboard.brake || touch.brake,
+      desiredHeading: touch.desiredHeading,
+    };
+  }
   return {
     throttle:
       Math.abs(touch.throttle) > Math.abs(keyboard.throttle)

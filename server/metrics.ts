@@ -24,6 +24,7 @@ export interface ClientMetricAggregate {
   name: ClientMetric['name'];
   device: ClientMetric['device'];
   bucket: ClientMetric['bucket'] | null;
+  milestone: Extract<ClientMetric, { name: 'session-depth' }>['milestone'] | null;
   count: number;
 }
 
@@ -76,8 +77,15 @@ const EMPTY_ACTIVITY: ActivityAggregate = {
   correctionsInvalid: 0,
 };
 
-function metricKey(metric: ClientMetric): string {
-  return `${metric.name}|${metric.device}|${metric.bucket ?? ''}`;
+export function clientMetricKey(metric: ClientMetric): string {
+  const milestone = metric.name === 'session-depth' ? metric.milestone : '';
+  return `${metric.name}|${metric.device}|${metric.bucket ?? ''}|${milestone}`;
+}
+
+export function clientMetricDeduplicationKey(metric: ClientMetric): string {
+  return metric.name === 'session-depth'
+    ? `${metric.name}|${metric.milestone}`
+    : metric.name;
 }
 
 function increment(map: Map<string, number>, key: string): void {
@@ -98,7 +106,7 @@ export class AnonymousMetrics {
   }
 
   recordClient(metric: ClientMetric): void {
-    const key = metricKey(metric);
+    const key = clientMetricKey(metric);
     this.metricShapes.set(key, metric);
     increment(this.lifetimeClient, key);
     increment(this.windowClient, key);
@@ -153,12 +161,13 @@ export class AnonymousMetrics {
           name: metric.name,
           device: metric.device,
           bucket: metric.bucket ?? null,
+          milestone: metric.name === 'session-depth' ? metric.milestone : null,
           count,
         };
       })
       .sort((left, right) =>
-        `${left.name}|${left.device}|${left.bucket ?? ''}`.localeCompare(
-          `${right.name}|${right.device}|${right.bucket ?? ''}`,
+        `${left.name}|${left.device}|${left.bucket ?? ''}|${left.milestone ?? ''}`.localeCompare(
+          `${right.name}|${right.device}|${right.bucket ?? ''}|${right.milestone ?? ''}`,
         ),
       );
   }

@@ -5,7 +5,7 @@ import type {
   ClientToServerEvents,
   ServerToClientEvents,
 } from '../shared/contracts.js';
-import { ROOM_CAPACITY } from '../shared/world.js';
+import { LOBBY_CAPACITY } from '../shared/world.js';
 import { loadServerConfig, type ServerConfig } from './config.js';
 import { createLogger } from './logger.js';
 import { GameWorld, type GameWorldOptions } from './world.js';
@@ -42,10 +42,10 @@ export function createRealtimeServer(options: RealtimeServerOptions = {}): Realt
   const mergedConfig = { ...loadServerConfig(), ...options.config };
   const config: ServerConfig = {
     ...mergedConfig,
-    roomCapacity: Math.min(
-      ROOM_CAPACITY,
+    lobbyCapacity: Math.min(
+      LOBBY_CAPACITY,
       mergedConfig.maxPlayers,
-      mergedConfig.roomCapacity,
+      mergedConfig.lobbyCapacity,
     ),
   };
   const logger = createLogger(config.logLevel);

@@ -1,7 +1,6 @@
 import { randomBytes, randomUUID } from 'node:crypto';
 import type { Server, Socket } from 'socket.io';
 import type {
-  ClientMetricName,
   ClientToServerEvents,
   JoinProfile,
   PlayerCorrection,
@@ -15,10 +14,14 @@ import type {
   WorldJoined,
 } from '../shared/contracts.js';
 import { distanceMeters } from '../shared/geo.js';
-import { SOCIAL_CONFIG } from '../shared/world.js';
+import { RACE_HEAT_CAPACITY, SOCIAL_CONFIG } from '../shared/world.js';
 import type { ServerConfig } from './config.js';
 import type { Logger } from './logger.js';
-import { AnonymousMetrics, type OperationalAggregate } from './metrics.js';
+import {
+  AnonymousMetrics,
+  clientMetricDeduplicationKey,
+  type OperationalAggregate,
+} from './metrics.js';
 import { validateMovement } from './movement.js';
 import { SlidingWindowRateLimiter } from './rate-limit.js';
 import { type RaceManagerOptions } from './race.js';
@@ -51,7 +54,7 @@ interface ActivePlayer {
   lastRateErrorAt: number;
   lastHornAt: number;
   lastQuickMessageAt: number;
-  seenMetrics: Set<ClientMetricName>;
+  seenMetricKeys: Set<string>;
 }
 
 interface DetachedSession {
@@ -66,6 +69,7 @@ interface DetachedSession {
   movementCreditMeters: number;
   lastHornAt: number;
   lastQuickMessageAt: number;
+  seenMetricKeys: Set<string>;
   expiresAt: number;
 }
 
@@ -160,11 +164,20 @@ export class GameWorld {
     this.lastTickAt = this.startedAt;
     this.metrics = new AnonymousMetrics(this.startedAt);
     this.rooms = new RoomDirectory(config.worldId, {
-      capacity: config.roomCapacity,
+      capacity: config.lobbyCapacity,
       codeFactory: options.roomCodeFactory,
       race: {
         ...options.race,
-        maxParticipants: options.race?.maxParticipants ?? config.roomCapacity,
+        maxSubscribers: Math.min(
+          config.lobbyCapacity,
+          options.race?.maxSubscribers ?? config.lobbyCapacity,
+        ),
+        heatCapacity: Math.min(
+          config.lobbyCapacity,
+          options.race?.heatCapacity ??
+            options.race?.maxParticipants ??
+            RACE_HEAT_CAPACITY,
+        ),
         random: options.race?.random ?? this.random,
       },
       now: this.now,
@@ -172,7 +185,7 @@ export class GameWorld {
   }
 
   attach(socket: GameSocket): void {
-    const connectionCeiling = this.config.maxPlayers + this.config.roomCapacity;
+    const connectionCeiling = this.config.maxPlayers + this.config.lobbyCapacity;
     if (this.connectedSockets.size >= connectionCeiling) {
       const rejectionTimer = setTimeout(() => {
         if (!socket.connected) return;
@@ -209,7 +222,13 @@ export class GameWorld {
 
     for (const room of this.rooms.rooms) {
       const before = room.race.getState();
-      if (room.race.advance(now, this.publicPlayerMap(room))) {
+      if (
+        room.race.advance(
+          now,
+          this.publicPlayerMap(room),
+          room.reservedPlayerIds,
+        )
+      ) {
         const after = room.race.getState();
         this.observeRaceTransition(before, after);
         if (after.status === 'countdown') this.applyRaceGrid(room, now);
@@ -307,7 +326,7 @@ export class GameWorld {
           lastRateErrorAt: 0,
           lastHornAt: resumable.lastHornAt,
           lastQuickMessageAt: resumable.lastQuickMessageAt,
-          seenMetrics: new Set(),
+          seenMetricKeys: new Set(resumable.seenMetricKeys),
         };
         this.activate(socket, active, room, true);
         return;
@@ -369,7 +388,7 @@ export class GameWorld {
       lastRateErrorAt: 0,
       lastHornAt: Number.NEGATIVE_INFINITY,
       lastQuickMessageAt: Number.NEGATIVE_INFINITY,
-      seenMetrics: new Set(),
+      seenMetricKeys: new Set(),
     };
     this.activate(socket, active, room, false);
   }
@@ -391,7 +410,7 @@ export class GameWorld {
     if (room.race.onPlayerAvailable(player.snapshot, now)) {
       const after = room.race.getState();
       this.observeRaceTransition(before, after);
-      if (after.status === 'countdown') this.applyRaceGrid(room, now);
+      if (this.shouldApplyGridAfterEvent(after, now)) this.applyRaceGrid(room, now);
       this.broadcastRaceState(room);
     }
     const joined: WorldJoined = {
@@ -468,17 +487,18 @@ export class GameWorld {
     if (!player) return;
     const room = this.rooms.get(player.roomCode);
     if (!room) return;
+    const now = this.now();
     const before = room.race.getState();
-    const result = room.race.join(player.snapshot, this.now());
+    const result = room.race.join(player.snapshot, now);
     if (result === 'full') {
-      this.emitError(socket, 'RACE_FULL', 'La playlist ya tiene doce participantes.', true);
+      this.emitError(socket, 'RACE_FULL', 'La playlist de este paseo está llena.', true);
       return;
     }
     if (result === 'joined') {
       this.metrics.recordActivity('playlistJoined');
       const after = room.race.getState();
       this.observeRaceTransition(before, after);
-      if (after.status === 'countdown') this.applyRaceGrid(room, this.now());
+      if (this.shouldApplyGridAfterEvent(after, now)) this.applyRaceGrid(room, now);
       this.broadcastRaceState(room);
     }
   }
@@ -488,12 +508,13 @@ export class GameWorld {
     if (!player) return;
     const room = this.rooms.get(player.roomCode);
     if (!room) return;
+    const now = this.now();
     const before = room.race.getState();
-    if (room.race.leave(player.playerId, this.now())) {
+    if (room.race.leave(player.playerId, now)) {
       this.metrics.recordActivity('playlistLeft');
       const after = room.race.getState();
       this.observeRaceTransition(before, after);
-      if (after.status === 'countdown') this.applyRaceGrid(room, this.now());
+      if (this.shouldApplyGridAfterEvent(after, now)) this.applyRaceGrid(room, now);
       this.broadcastRaceState(room);
     }
   }
@@ -551,8 +572,10 @@ export class GameWorld {
     const player = this.playerForSocket(socket);
     if (!player) return;
     const metric = parseClientMetric(rawMetric);
-    if (!metric || player.seenMetrics.has(metric.name)) return;
-    player.seenMetrics.add(metric.name);
+    if (!metric) return;
+    const key = clientMetricDeduplicationKey(metric);
+    if (player.seenMetricKeys.has(key)) return;
+    player.seenMetricKeys.add(key);
     this.metrics.recordClient(metric);
   }
 
@@ -580,6 +603,7 @@ export class GameWorld {
       movementCreditMeters: player.movementCreditMeters,
       lastHornAt: player.lastHornAt,
       lastQuickMessageAt: player.lastQuickMessageAt,
+      seenMetricKeys: new Set(player.seenMetricKeys),
       expiresAt,
     });
     this.rooms.detach(room, playerId);
@@ -605,7 +629,7 @@ export class GameWorld {
     this.observeRaceTransition(before, after);
     this.rooms.release(room, session.playerId);
     if (this.rooms.get(room.code)) {
-      if (after.status === 'countdown') this.applyRaceGrid(room, now);
+      if (this.shouldApplyGridAfterEvent(after, now)) this.applyRaceGrid(room, now);
       if (room.race.version !== version) this.broadcastRaceState(room);
     }
   }
@@ -666,6 +690,14 @@ export class GameWorld {
 
   private broadcastRaceState(room: RoomRuntime): void {
     this.io.to(room.socketRoom).emit('race:state', room.race.getState());
+  }
+
+  private shouldApplyGridAfterEvent(state: RaceState, now: number): boolean {
+    return (
+      state.status === 'countdown' &&
+      state.gridLocksAt !== null &&
+      now < state.gridLocksAt
+    );
   }
 
   private applyRaceGrid(room: RoomRuntime, now: number): void {

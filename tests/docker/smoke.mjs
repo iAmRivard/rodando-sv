@@ -3,7 +3,7 @@ import { io } from 'socket.io-client';
 
 const baseUrl = new URL(process.env.BASE_URL ?? 'http://127.0.0.1');
 const timeoutMs = Number(process.env.SMOKE_TIMEOUT_MS ?? 10_000);
-const expectedRoomCapacity = Number(process.env.EXPECTED_ROOM_CAPACITY ?? 12);
+const expectedRoomCapacity = Number(process.env.EXPECTED_LOBBY_CAPACITY ?? 32);
 const routeAssets = [
   ['sprint-centro-v1', 1_010],
   ['sprint-escalon-v1', 999.61],
@@ -147,6 +147,8 @@ async function checkSocket() {
     assert.equal(joined.roomCapacity, expectedRoomCapacity);
     assert.ok(routeAssets.some(([routeId]) => routeId === joined.race.routeId));
     assert.equal(joined.race.modeId, 'ruta-relampago-v1');
+    assert.equal(joined.race.heatCapacity, 12);
+    assert.deepEqual(joined.race.queuedPlayerIds, []);
 
     const guestJoinedPromise = new Promise((resolve, reject) => {
       const timer = setTimeout(() => reject(new Error('invited world:joined timed out')), timeoutMs);

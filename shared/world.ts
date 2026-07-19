@@ -1,9 +1,10 @@
 import type { RaceGate, RaceRouteId, SpawnPoint } from './contracts.js';
 
 export const WORLD_ID = 'san-salvador';
-export const MAX_PLAYER_SPEED_MPS = 26;
+export const MAX_PLAYER_SPEED_MPS = 34;
 export const NETWORK_INPUT_HZ = 10;
-export const ROOM_CAPACITY = 12;
+export const LOBBY_CAPACITY = 32;
+export const RACE_HEAT_CAPACITY = 12;
 export const MAP_BOUNDS: [[number, number], [number, number]] = [
   [-90.2, 13.05],
   [-87.6, 14.55],
@@ -95,7 +96,7 @@ export const RACE_GATES: RaceGate[] = RACE_ROUTES[0]!.gates.map((gate) => ({
 export const RACE_CONFIG = {
   modeId: 'ruta-relampago-v1' as const,
   lengthMeters: RACE_ROUTES[0]!.lengthMeters,
-  maxParticipants: ROOM_CAPACITY,
+  maxParticipants: RACE_HEAT_CAPACITY,
   countdownMs: 5_000,
   gridLockLeadMs: 1_000,
   timeLimitMs: 90_000,

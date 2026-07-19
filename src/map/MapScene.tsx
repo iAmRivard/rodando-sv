@@ -208,7 +208,7 @@ export function MapScene({
           container: containerRef.current,
           style: '/map-assets/styles/el-salvador.json',
           center: [current.longitude, current.latitude],
-          zoom: 15.6,
+          zoom: 16.1,
           bearing: 0,
           pitch: 0,
           minZoom: 7,
@@ -287,11 +287,17 @@ export function MapScene({
 
           if (localMarker) {
             localMarker.marker.setLngLat([local.longitude, local.latitude]);
+            localMarker.root.dataset.longitude = String(local.longitude);
+            localMarker.root.dataset.latitude = String(local.latitude);
+            localMarker.root.dataset.heading = String(local.heading);
             const scale = reducedMotion
               ? 1
               : 1 + Math.min(Math.abs(local.speed) / MAX_PLAYER_SPEED_MPS, 1) * 0.06;
             localMarker.car.style.transform = `rotate(${local.heading}deg) scale(${scale})`;
             localMarker.car.classList.toggle('is-skidding', feedback.skidding && !reducedMotion);
+            localMarker.car.style.filter = feedback.speedRatio > 0.65 && !reducedMotion
+              ? 'drop-shadow(0 0 7px rgb(17 191 210 / 42%))'
+              : '';
             const selfId = selfIdRef.current;
             updateBubble(localMarker, selfId ? socialSignalsRef.current.get(selfId) : undefined, serverNow);
           }
@@ -320,10 +326,10 @@ export function MapScene({
           if (loaded && followingRef.current && now - lastCameraAt >= 33) {
             const lookaheadMeters = reducedMotion
               ? 0
-              : Math.min(Math.max(local.speed, 0) / MAX_PLAYER_SPEED_MPS, 1) * 24;
+              : Math.min(Math.max(local.speed, 0) / MAX_PLAYER_SPEED_MPS, 1) * 28;
             const target = moveCoordinate(
               [local.longitude, local.latitude],
-              local.heading,
+              local.travelHeading ?? local.heading,
               lookaheadMeters,
             );
             if (reducedMotion) {

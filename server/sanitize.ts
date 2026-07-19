@@ -4,6 +4,7 @@ import {
   CLIENT_METRIC_BUCKETS,
   CLIENT_METRIC_NAMES,
   QUICK_MESSAGE_IDS,
+  SESSION_DEPTH_MILESTONES,
   type CarBody,
   type CarColor,
   type ClientMetric,
@@ -17,6 +18,7 @@ const allowedColors = new Set<string>(CAR_COLORS);
 const allowedQuickMessages = new Set<string>(QUICK_MESSAGE_IDS);
 const allowedMetricNames = new Set<string>(CLIENT_METRIC_NAMES);
 const allowedMetricBuckets = new Set<string>(CLIENT_METRIC_BUCKETS);
+const allowedSessionDepthMilestones = new Set<string>(SESSION_DEPTH_MILESTONES);
 const ROOM_CODE_PATTERN = /^[23456789ABCDEFGHJKLMNPQRSTUVWXYZ]{8}$/;
 
 function isRecord(value: unknown): value is Record<string, unknown> {
@@ -105,18 +107,40 @@ export function parseClientMetric(value: unknown): ClientMetric | null {
   ) {
     return null;
   }
-  const isInviteMetric = value.name === 'invite-shared';
+  if (value.name === 'invite-shared') {
+    if (value.bucket !== undefined || value.milestone !== undefined) return null;
+    return { name: 'invite-shared', device: value.device };
+  }
+  if (value.name === 'session-depth') {
+    if (
+      value.bucket !== undefined ||
+      typeof value.milestone !== 'string' ||
+      !allowedSessionDepthMilestones.has(value.milestone)
+    ) {
+      return null;
+    }
+    return {
+      name: 'session-depth',
+      device: value.device,
+      milestone: value.milestone as Extract<
+        ClientMetric,
+        { name: 'session-depth' }
+      >['milestone'],
+    };
+  }
   if (
-    (isInviteMetric && value.bucket !== undefined) ||
-    (!isInviteMetric &&
-      (typeof value.bucket !== 'string' || !allowedMetricBuckets.has(value.bucket)))
+    value.milestone !== undefined ||
+    typeof value.bucket !== 'string' ||
+    !allowedMetricBuckets.has(value.bucket)
   ) {
     return null;
   }
-  if (isInviteMetric) return { name: 'invite-shared', device: value.device };
   return {
-    name: value.name as Exclude<ClientMetric['name'], 'invite-shared'>,
+    name: value.name as 'map-ready' | 'first-drive',
     device: value.device,
-    bucket: value.bucket as NonNullable<ClientMetric['bucket']>,
+    bucket: value.bucket as Extract<
+      ClientMetric,
+      { name: 'map-ready' | 'first-drive' }
+    >['bucket'],
   };
 }

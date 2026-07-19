@@ -6,8 +6,14 @@ export const RACE_ROUTE_IDS = [
   'sprint-monumento-v1',
 ] as const;
 export const QUICK_MESSAGE_IDS = ['hello', 'race', 'follow', 'good-game'] as const;
-export const CLIENT_METRIC_NAMES = ['map-ready', 'first-drive', 'invite-shared'] as const;
+export const CLIENT_METRIC_NAMES = [
+  'map-ready',
+  'first-drive',
+  'invite-shared',
+  'session-depth',
+] as const;
 export const CLIENT_METRIC_BUCKETS = ['<1s', '1-3s', '3-5s', '>5s'] as const;
+export const SESSION_DEPTH_MILESTONES = ['2m', '5m', '10m'] as const;
 
 export type CarBody = (typeof CAR_BODIES)[number];
 export type CarColor = (typeof CAR_COLORS)[number];
@@ -15,6 +21,7 @@ export type RaceRouteId = (typeof RACE_ROUTE_IDS)[number];
 export type QuickMessageId = (typeof QUICK_MESSAGE_IDS)[number];
 export type ClientMetricName = (typeof CLIENT_METRIC_NAMES)[number];
 export type ClientMetricBucket = (typeof CLIENT_METRIC_BUCKETS)[number];
+export type SessionDepthMilestone = (typeof SESSION_DEPTH_MILESTONES)[number];
 
 export interface JoinProfile {
   nickname: string;
@@ -41,12 +48,18 @@ export interface SocialSignal {
 
 export type ClientMetric =
   | {
-      name: Exclude<ClientMetricName, 'invite-shared'>;
+      name: 'map-ready' | 'first-drive';
       bucket: ClientMetricBucket;
       device: 'mobile' | 'desktop';
     }
   | {
       name: 'invite-shared';
+      bucket?: never;
+      device: 'mobile' | 'desktop';
+    }
+  | {
+      name: 'session-depth';
+      milestone: SessionDepthMilestone;
       bucket?: never;
       device: 'mobile' | 'desktop';
     };
@@ -113,7 +126,9 @@ export interface RaceState {
   roundNumber: number;
   raceId: string | null;
   status: RaceStatus;
+  heatCapacity: number;
   participants: RaceParticipant[];
+  queuedPlayerIds: string[];
   gates: RaceGate[];
   startsAt: number | null;
   gridLocksAt: number | null;

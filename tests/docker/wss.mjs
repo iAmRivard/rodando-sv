@@ -4,7 +4,7 @@ import { io } from 'socket.io-client';
 const deployUrl = new URL(process.env.DEPLOY_URL ?? 'https://invalid.local');
 const timeoutMs = Number(process.env.SMOKE_TIMEOUT_MS ?? 15_000);
 const runFeatureSmoke = process.env.SMOKE_FEATURES === '1';
-const expectedRoomCapacity = Number(process.env.EXPECTED_ROOM_CAPACITY ?? 12);
+const expectedRoomCapacity = Number(process.env.EXPECTED_LOBBY_CAPACITY ?? 32);
 
 assert.equal(
   deployUrl.protocol,
@@ -72,7 +72,7 @@ try {
   }
 
   process.stdout.write(
-    `WSS smoke passed for ${deployUrl.origin}${runFeatureSmoke ? ' with v1.1 feature checks' : ''}.\n`,
+    `WSS smoke passed for ${deployUrl.origin}${runFeatureSmoke ? ' with v1.2 feature checks' : ''}.\n`,
   );
 } finally {
   socket.disconnect();

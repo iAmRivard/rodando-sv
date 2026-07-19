@@ -68,7 +68,7 @@ export function JoinScreen({ roomCode, onPlay }: JoinScreenProps) {
           <p className="join-description">Recorré El Salvador y encontrá a otros jugadores en el mapa.</p>
           {roomCode && (
             <p className="join-room" data-testid="requested-room">
-              Entrás a la sala <strong>{roomCode}</strong>
+              Tu invitación está lista. Vas a rodar con tu grupo.
             </p>
           )}
         </div>
@@ -158,7 +158,7 @@ export function JoinScreen({ roomCode, onPlay }: JoinScreenProps) {
           </fieldset>
 
           <button className="primary-button" type="submit">
-            Jugar
+            Salir a rodar
           </button>
           <p className="privacy-note">Sin cuenta, chat ni ubicación GPS.</p>
         </form>
