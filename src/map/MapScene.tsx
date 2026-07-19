@@ -208,7 +208,7 @@ export function MapScene({
           container: containerRef.current,
           style: '/map-assets/styles/el-salvador.json',
           center: [current.longitude, current.latitude],
-          zoom: 16.1,
+          zoom: 16.25,
           bearing: 0,
           pitch: 0,
           minZoom: 7,
@@ -326,7 +326,7 @@ export function MapScene({
           if (loaded && followingRef.current && now - lastCameraAt >= 33) {
             const lookaheadMeters = reducedMotion
               ? 0
-              : Math.min(Math.max(local.speed, 0) / MAX_PLAYER_SPEED_MPS, 1) * 28;
+              : Math.min(Math.max(local.speed, 0) / MAX_PLAYER_SPEED_MPS, 1) * 32;
             const target = moveCoordinate(
               [local.longitude, local.latitude],
               local.travelHeading ?? local.heading,

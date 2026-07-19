@@ -72,7 +72,7 @@ try {
   }
 
   process.stdout.write(
-    `WSS smoke passed for ${deployUrl.origin}${runFeatureSmoke ? ' with v1.2 feature checks' : ''}.\n`,
+    `WSS smoke passed for ${deployUrl.origin}${runFeatureSmoke ? ' with v1.3 feature checks' : ''}.\n`,
   );
 } finally {
   socket.disconnect();

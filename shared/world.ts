@@ -1,7 +1,7 @@
 import type { RaceGate, RaceRouteId, SpawnPoint } from './contracts.js';
 
 export const WORLD_ID = 'san-salvador';
-export const MAX_PLAYER_SPEED_MPS = 34;
+export const MAX_PLAYER_SPEED_MPS = 38;
 export const NETWORK_INPUT_HZ = 10;
 export const LOBBY_CAPACITY = 32;
 export const RACE_HEAT_CAPACITY = 12;

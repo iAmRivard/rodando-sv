@@ -2,6 +2,7 @@ import { beforeEach, describe, expect, it } from 'vitest';
 import { sampleRouteGhost } from '../../src/game/ghost';
 import {
   MAX_GHOST_SAMPLES,
+  claimDrivingModelNotice,
   loadBestTime,
   loadRouteGhost,
   roomRequestFromUrl,
@@ -80,11 +81,25 @@ describe('local route ghost', () => {
     expect(loaded?.timeMs).toBe(88_000);
   });
 
-  it('migrates the existing Centro best without leaking it to other routes', () => {
+  it('starts v2 records fresh while preserving every previous storage entry', () => {
     localStorage.setItem('rodando-sv:sprint-centro-v1:best', '43210');
+    localStorage.setItem('rodando-sv:route-bests:v1', JSON.stringify({
+      'sprint-centro-v1': 41_000,
+    }));
+    localStorage.setItem('rodando-sv:route-ghosts:v1', JSON.stringify({
+      'sprint-centro-v1': { timeMs: 41_000, samples: [] },
+    }));
 
-    expect(loadBestTime('sprint-centro-v1')).toBe(43_210);
+    expect(loadBestTime('sprint-centro-v1')).toBeNull();
     expect(loadBestTime('sprint-monumento-v1')).toBeNull();
+    expect(localStorage.getItem('rodando-sv:sprint-centro-v1:best')).toBe('43210');
+    expect(localStorage.getItem('rodando-sv:route-bests:v1')).toContain('41000');
+    expect(localStorage.getItem('rodando-sv:route-ghosts:v1')).toContain('41000');
+  });
+
+  it('claims the new-driving notice only once without depending on old records', () => {
+    expect(claimDrivingModelNotice()).toBe(true);
+    expect(claimDrivingModelNotice()).toBe(false);
   });
 
   it('distinguishes an absent room from valid and malformed invite links', () => {

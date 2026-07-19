@@ -23,9 +23,12 @@ describe('movimiento arcade', () => {
     }
 
     expect(state.speed).toBe(VEHICLE_PHYSICS.maxForwardSpeed);
-    expect(VEHICLE_PHYSICS.maxForwardSpeed).toBe(34);
-    expect(VEHICLE_PHYSICS.forwardAcceleration).toBe(12);
-    expect(VEHICLE_PHYSICS.brakeDeceleration).toBe(18);
+    expect(VEHICLE_PHYSICS.maxForwardSpeed).toBe(38);
+    expect(VEHICLE_PHYSICS.forwardAcceleration).toBe(15);
+    expect(VEHICLE_PHYSICS.brakeDeceleration).toBe(23);
+    expect(VEHICLE_PHYSICS.rollingDeceleration).toBe(3.2);
+    expect(VEHICLE_PHYSICS.turnRateDegrees).toBe(104);
+    expect(VEHICLE_PHYSICS.touchTurnRateDegrees).toBe(330);
     expect(distanceMeters([start.longitude, start.latitude], [state.longitude, state.latitude]))
       .toBeGreaterThan(400);
   });

@@ -1,6 +1,7 @@
 import { describe, expect, it } from 'vitest';
 import {
   JOYSTICK_DEADZONE,
+  JOYSTICK_FULL_THROTTLE_RADIUS,
   mergeDriveInputs,
   screenVectorToDriveInput,
 } from '../../src/game/controls.js';
@@ -32,10 +33,22 @@ describe('control móvil relativo a la pantalla', () => {
 
   it('aplica zona muerta remapeada y magnitud progresiva', () => {
     const neutral = screenVectorToDriveInput(JOYSTICK_DEADZONE, 0);
-    const halfway = screenVectorToDriveInput((1 + JOYSTICK_DEADZONE) / 2, 0);
+    const halfway = screenVectorToDriveInput(
+      (JOYSTICK_FULL_THROTTLE_RADIUS + JOYSTICK_DEADZONE) / 2,
+      0,
+    );
     expect(neutral).toEqual(idleDriveInput());
     expect(halfway.throttle).toBeCloseTo(0.5, 8);
     expect(halfway.desiredHeading).toBe(90);
+  });
+
+  it('entrega aceleración completa desde el 75% del radio', () => {
+    const threshold = screenVectorToDriveInput(JOYSTICK_FULL_THROTTLE_RADIUS, 0);
+    const edge = screenVectorToDriveInput(1, 0);
+
+    expect(JOYSTICK_FULL_THROTTLE_RADIUS).toBe(0.75);
+    expect(threshold.throttle).toBe(1);
+    expect(edge.throttle).toBe(1);
   });
 
   it('una entrada liberada o cancelada vuelve a neutro y cede al teclado', () => {

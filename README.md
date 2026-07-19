@@ -1,8 +1,9 @@
 # Rodando SV
 
-Juego web 2D de conducción multijugador sobre un mapa autónomo de El Salvador. La versión 1.2 reúne
+Juego web 2D de conducción multijugador sobre un mapa autónomo de El Salvador. La versión 1.3 reúne
 a los jugadores en paseos públicos de hasta 32 personas, permite compartir invitaciones y ofrece
-mangas opcionales de 12 entre Centro, Escalón y Monumento sin abandonar el mismo mundo.
+mangas opcionales de 12 entre Centro, Escalón y Monumento sin abandonar el mismo mundo. Su manejo
+sube a 38 m/s, responde antes al joystick y conserva una física idéntica para todos los carros.
 
 El proyecto es una aplicación nueva y ligera inspirada en
 [`iAmRivard/mvp-elsalvador-game`](https://github.com/iAmRivard/mvp-elsalvador-game). Reutiliza su
@@ -13,14 +14,14 @@ completo en ejecución.
 ## Qué incluye
 
 - Mapa MapLibre plano y navegable de todo El Salvador, servido desde el mismo origen.
-- Movimiento arcade a 34 m/s como máximo, igual para todas las carrocerías y colores.
+- Movimiento arcade a 38 m/s como máximo, igual para todas las carrocerías y colores.
 - Presencia Socket.IO con snapshots a 10 Hz, interpolación visual y reanudación corta por token.
 - Paseos públicos efímeros de hasta 32 personas con asignación automática e invitación por enlace.
 - Tres carrocerías cosméticas, seis colores y apodo local de 2 a 18 caracteres.
 - Carreras opcionales de seis puertas por Centro (1,010 m), Escalón (999.61 m) y Monumento
   (1,092.63 m), con mangas de 12, cola justa y rotación automática mientras el jugador compite.
 - Bocina y cuatro mensajes rápidos de proximidad, sin chat libre ni historial.
-- Fantasma local del mejor recorrido, sonido por checkpoint, derrape visual y cámara con anticipación.
+- Fantasma local v2 del mejor recorrido, sonido por checkpoint, derrape visual y cámara con anticipación.
 - Controles WASD/flechas en escritorio; joystick relativo a la pantalla, freno y centrado en móvil.
 - Backend efímero de una sola réplica, sin cuentas, chat, base de datos, Redis ni volúmenes.
 - Imagen web Nginx y proceso realtime Node listos para Docker Compose y Dokploy.
@@ -67,10 +68,28 @@ contexto Docker; no debe copiarse, importarse ni convertirse en variable de Vite
 El backend emite cada minuto un agregado JSON de salas, ocupación, memoria, retraso máximo del tick,
 entradas, reanudaciones, desconexiones, señales sociales y carreras. El cliente solo puede reportar
 métricas cerradas de carga, primer movimiento, invitación y profundidad de sesión a 2, 5 y 10
-minutos; no existe un evento arbitrario. Estos agregados no incluyen apodos, coordenadas, códigos de
+minutos; no existe un evento arbitrario. `map-ready` y la profundidad se separan por la ocupación
+humana que había al entrar (`1`, `2-3`, `4-8` o `9+`). Al terminar una sesión, el servidor agrega su
+velocidad máxima en `<50%`, `50-80%` o `>80%`, separada por móvil/escritorio. Estos agregados no incluyen apodos, coordenadas, códigos de
 sala, tokens ni un identificador persistente de analítica. Los logs salen por stdout para que
 Dokploy aplique la retención operativa elegida por quien administra el servidor. Nginx no genera
 logs de acceso, evitando registrar IP, User-Agent, códigos de sala o identificadores de transporte.
+
+Los récords y fantasmas del manejo anterior permanecen en `localStorage`, pero v1.3 utiliza claves
+v2 nuevas para que los tiempos no mezclen físicas distintas. El juego avisa este reinicio una sola
+vez y no borra los datos anteriores.
+
+## Evaluación de v1.3 y guías
+
+Primero se recopilarán siete días de referencia con v1.2 y siete días con v1.3; si hay menos de 50
+sesiones móviles, la ventana se extiende hasta 14 días. Se aprueba el manejo si al menos 7 de 10
+testers lo prefieren, las tasas de 5 y 10 minutos no caen más de 5%, los DNF no suben más de tres
+puntos y las correcciones por cada 100 ingresos no aumentan más de 20%.
+
+Las guías todavía no están implementadas ni existe una variable para habilitarlas. Solo se evaluarán
+para v1.4 cuando, con al menos 25 sesiones por grupo, la tasa de cinco minutos de quienes entran con
+1–3 humanos sea 20% relativamente menor que la de quienes entran con 4 o más. Esto mantiene cada
+experimento atribuible y evita disfrazar actividad artificial como jugadores reales.
 
 ## Verificación rápida
 
