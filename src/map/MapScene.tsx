@@ -53,6 +53,8 @@ interface RenderedMarker {
   signalId: string | null;
 }
 
+type MarkerKind = 'local' | 'remote' | 'guide' | 'ghost';
+
 let protocolReady = false;
 
 function createCarElement(profile: Pick<JoinProfile, 'body' | 'color'>): HTMLDivElement {
@@ -75,20 +77,38 @@ function createCarElement(profile: Pick<JoinProfile, 'body' | 'color'>): HTMLDiv
 function createMarkerElement(
   profile: Pick<JoinProfile, 'body' | 'color'>,
   nickname: string,
-  kind: 'local' | 'remote' | 'ghost',
+  kind: MarkerKind,
 ): Omit<RenderedMarker, 'marker'> {
   const root = document.createElement('div');
   root.className = `player-marker player-marker--${kind}`;
   root.setAttribute('role', 'img');
   root.setAttribute(
     'aria-label',
-    kind === 'local' ? `Tu carro, ${nickname}` : kind === 'ghost' ? 'Tu mejor recorrido' : `Jugador ${nickname}`,
+    kind === 'local'
+      ? `Tu carro, ${nickname}`
+      : kind === 'ghost'
+        ? 'Tu mejor recorrido'
+        : kind === 'guide'
+          ? `Guía ${nickname}`
+          : `Jugador ${nickname}`,
   );
-  if (kind === 'remote') root.dataset.remotePlayer = 'true';
+  if (kind === 'remote' || kind === 'guide') root.dataset.remotePlayer = 'true';
+  root.dataset.actorType = kind === 'guide' ? 'guide' : 'human';
 
   const label = document.createElement('span');
   label.className = 'player-marker__label';
-  label.textContent = kind === 'local' ? 'VOS' : kind === 'ghost' ? 'TU MEJOR' : nickname;
+  if (kind === 'guide') {
+    const name = document.createElement('span');
+    name.className = 'player-marker__label-name';
+    name.textContent = nickname;
+    const badge = document.createElement('span');
+    badge.className = 'player-marker__guide-badge';
+    badge.textContent = 'GUÍA';
+    badge.setAttribute('aria-hidden', 'true');
+    label.append(name, badge);
+  } else {
+    label.textContent = kind === 'local' ? 'VOS' : kind === 'ghost' ? 'TU MEJOR' : nickname;
+  }
   const car = createCarElement(profile);
   car.classList.add('player-marker__car');
   const bubble = document.createElement('span');
@@ -355,7 +375,11 @@ export function MapScene({
             sampled.push(player);
             let rendered = remoteMarkers.get(playerId);
             if (!rendered) {
-              const element = createMarkerElement(player, player.nickname, 'remote');
+              const element = createMarkerElement(
+                player,
+                player.nickname,
+                player.actorType === 'guide' ? 'guide' : 'remote',
+              );
               rendered = {
                 ...element,
                 marker: new maplibregl.Marker({ element: element.root, anchor: 'center' })
@@ -384,6 +408,7 @@ export function MapScene({
             const marginX = Math.min(76, width * 0.2);
             const marginY = Math.min(96, height * 0.22);
             const indicators = sampled
+              .filter((player) => player.actorType === 'human')
               .filter((player) => !map!.getBounds().contains([player.longitude, player.latitude]))
               .map((player) => {
                 const point = map!.project([player.longitude, player.latitude]);

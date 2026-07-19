@@ -2,6 +2,13 @@ import { defineConfig, devices } from '@playwright/test';
 
 const baseURL = process.env.PLAYWRIGHT_BASE_URL ?? 'http://127.0.0.1:5173';
 const useExternalServer = Boolean(process.env.PLAYWRIGHT_BASE_URL);
+const realtimePort = process.env.PLAYWRIGHT_REALTIME_PORT ?? '3100';
+const webServerEnvironment = {
+  ...process.env,
+  GUIDES_ENABLED: process.env.GUIDES_ENABLED ?? 'true',
+  PORT: realtimePort,
+  REALTIME_PROXY_TARGET: `http://127.0.0.1:${realtimePort}`,
+};
 
 export default defineConfig({
   testDir: './tests/e2e',
@@ -34,12 +41,24 @@ export default defineConfig({
   ],
   webServer: useExternalServer
     ? undefined
-    : {
-        command: 'npm run dev',
-        url: baseURL,
-        reuseExistingServer: !process.env.CI,
-        timeout: 120_000,
-        stdout: 'pipe',
-        stderr: 'pipe',
-      },
+    : [
+        {
+          command: 'node --import tsx server/index.ts',
+          url: `http://127.0.0.1:${realtimePort}/api/healthz`,
+          env: webServerEnvironment,
+          reuseExistingServer: !process.env.CI,
+          timeout: 120_000,
+          stdout: 'pipe',
+          stderr: 'pipe',
+        },
+        {
+          command: 'node node_modules/vite/bin/vite.js --host 0.0.0.0',
+          url: baseURL,
+          env: webServerEnvironment,
+          reuseExistingServer: !process.env.CI,
+          timeout: 120_000,
+          stdout: 'pipe',
+          stderr: 'pipe',
+        },
+      ],
 });

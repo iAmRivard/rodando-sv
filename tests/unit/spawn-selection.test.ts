@@ -11,6 +11,7 @@ const spawns: SpawnPoint[] = [
 function playerAt(spawn: SpawnPoint, id: string): PlayerSnapshot {
   return {
     playerId: id,
+    actorType: 'human',
     nickname: id,
     body: 'torogoz',
     color: 'cielo',

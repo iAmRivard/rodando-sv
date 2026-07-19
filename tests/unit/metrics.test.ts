@@ -115,6 +115,9 @@ describe('anonymous v1.3 metrics', () => {
     const metrics = new AnonymousMetrics(0);
     metrics.recordClient({ name: 'map-ready', bucket: '<1s', device: 'mobile' }, '2-3');
     metrics.recordSessionMaximumSpeed('mobile', 38, 38);
+    metrics.recordActivity('guideAdded');
+    metrics.recordActivity('guideRemoved');
+    metrics.recordActivity('guideGreetings');
 
     expect(metrics.flushIfDue(59_999, logger, operationalSnapshot())).toBe(false);
     expect(metrics.flushIfDue(60_000, logger, operationalSnapshot())).toBe(true);
@@ -124,6 +127,11 @@ describe('anonymous v1.3 metrics', () => {
       details: {
         clientMetrics: [{ entryOccupancy: '2-3', count: 1 }],
         sessionMaximumSpeed: [{ device: 'mobile', bucket: '>80%', count: 1 }],
+        activity: {
+          guideAdded: 1,
+          guideRemoved: 1,
+          guideGreetings: 1,
+        },
       },
     });
 
@@ -131,10 +139,20 @@ describe('anonymous v1.3 metrics', () => {
     expect(entries[1]?.details).toMatchObject({
       clientMetrics: [],
       sessionMaximumSpeed: [],
+      activity: {
+        guideAdded: 0,
+        guideRemoved: 0,
+        guideGreetings: 0,
+      },
     });
     expect(metrics.getClientAggregates()).toHaveLength(1);
     expect(metrics.getSessionSpeedAggregates()).toEqual([
       { device: 'mobile', bucket: '>80%', count: 1 },
     ]);
+    expect(metrics.getActivity()).toMatchObject({
+      guideAdded: 1,
+      guideRemoved: 1,
+      guideGreetings: 1,
+    });
   });
 });

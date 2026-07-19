@@ -20,6 +20,7 @@ const gates: RaceGate[] = [start, gateOne, gateTwo].map((center, index) => ({
 function player(playerId: string, coordinate: [number, number] = start): PlayerSnapshot {
   return {
     playerId,
+    actorType: 'human',
     nickname: `Piloto ${playerId}`,
     body: 'torogoz',
     color: 'cielo',

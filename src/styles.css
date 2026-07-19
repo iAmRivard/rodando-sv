@@ -704,6 +704,37 @@ button:disabled {
   color: var(--accent);
 }
 
+.player-marker--guide .player-marker__label {
+  display: flex;
+  align-items: center;
+  gap: 5px;
+  border-color: rgb(17 191 210 / 44%);
+  background: rgb(12 31 29 / 94%);
+  color: #edf4f1;
+}
+
+.player-marker__label-name {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.player-marker__guide-badge {
+  flex: 0 0 auto;
+  padding: 2px 4px;
+  border-radius: 4px;
+  background: rgb(17 191 210 / 16%);
+  color: #77dfe8;
+  font-size: 7px;
+  font-weight: 800;
+  letter-spacing: 0.08em;
+  line-height: 1;
+}
+
+.player-marker--guide .player-marker__car {
+  filter: drop-shadow(0 0 5px rgb(17 191 210 / 24%));
+}
+
 .player-marker__car {
   transform-origin: center;
   will-change: transform;

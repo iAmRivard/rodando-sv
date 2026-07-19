@@ -8,6 +8,7 @@ export interface ServerConfig {
   lobbyCapacity: number;
   snapshotHz: number;
   resumeTtlMs: number;
+  guidesEnabled: boolean;
   logLevel: 'silent' | 'error' | 'warn' | 'info' | 'debug';
 }
 
@@ -31,6 +32,14 @@ function integerFromEnv(
   return parsed;
 }
 
+function booleanFromEnv(value: string | undefined, fallback: boolean): boolean {
+  if (value === undefined) return fallback;
+  const normalized = value.trim().toLowerCase();
+  if (['1', 'true', 'yes', 'on'].includes(normalized)) return true;
+  if (['0', 'false', 'no', 'off'].includes(normalized)) return false;
+  return fallback;
+}
+
 export function loadServerConfig(env: NodeJS.ProcessEnv = process.env): ServerConfig {
   const requestedLevel = env.LOG_LEVEL as ServerConfig['logLevel'] | undefined;
   const maxPlayers = integerFromEnv(env.MAX_PLAYERS, 32, 1, 1_000);
@@ -47,6 +56,7 @@ export function loadServerConfig(env: NodeJS.ProcessEnv = process.env): ServerCo
     lobbyCapacity,
     snapshotHz: integerFromEnv(env.SNAPSHOT_HZ, 10, 1, 30),
     resumeTtlMs: integerFromEnv(env.RESUME_TTL_MS, 20_000, 1_000, 300_000),
+    guidesEnabled: booleanFromEnv(env.GUIDES_ENABLED, false),
     logLevel: requestedLevel && LOG_LEVELS.has(requestedLevel) ? requestedLevel : 'info',
   };
 }

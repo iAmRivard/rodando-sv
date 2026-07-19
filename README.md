@@ -1,9 +1,10 @@
 # Rodando SV
 
-Juego web 2D de conducción multijugador sobre un mapa autónomo de El Salvador. La versión 1.3 reúne
+Juego web 2D de conducción multijugador sobre un mapa autónomo de El Salvador. El piloto v1.4a reúne
 a los jugadores en paseos públicos de hasta 32 personas, permite compartir invitaciones y ofrece
 mangas opcionales de 12 entre Centro, Escalón y Monumento sin abandonar el mismo mundo. Su manejo
-sube a 38 m/s, responde antes al joystick y conserva una física idéntica para todos los carros.
+sube a 38 m/s, responde antes al joystick y conserva una física idéntica para todos los carros. En
+paseos con poca ocupación puede añadir guías ambientales, siempre identificadas y fuera de carreras.
 
 El proyecto es una aplicación nueva y ligera inspirada en
 [`iAmRivard/mvp-elsalvador-game`](https://github.com/iAmRivard/mvp-elsalvador-game). Reutiliza su
@@ -23,6 +24,8 @@ completo en ejecución.
 - Bocina y cuatro mensajes rápidos de proximidad, sin chat libre ni historial.
 - Fantasma local v2 del mejor recorrido, sonido por checkpoint, derrape visual y cámara con anticipación.
 - Controles WASD/flechas en escritorio; joystick relativo a la pantalla, freno y centrado en móvil.
+- Hasta tres guías ambientales opcionales en paseos con 1–3 personas, con distintivo `GUÍA`, saludo
+  inicial y movimiento por rutas locales; no cuentan como personas ni participan en carreras.
 - Backend efímero de una sola réplica, sin cuentas, chat, base de datos, Redis ni volúmenes.
 - Imagen web Nginx y proceso realtime Node listos para Docker Compose y Dokploy.
 
@@ -56,6 +59,7 @@ Las variables admitidas están documentadas en `.env.example`:
 | `LOBBY_CAPACITY` | `32` | Capacidad de cada paseo público. No aumenta el límite global. |
 | `SNAPSHOT_HZ` | `10` | Frecuencia de snapshots del mundo. |
 | `RESUME_TTL_MS` | `20000` | Ventana para recuperar identidad y posición tras desconexión. |
+| `GUIDES_ENABLED` | `false` | Habilita el piloto de guías ambientales. Usa `true` solo en el despliegue donde se evaluará. |
 | `LOG_LEVEL` | `info` | Nivel de registro del backend. |
 
 `PORT=3000` se usa solamente para escuchar dentro del contenedor o durante desarrollo.
@@ -66,7 +70,8 @@ contexto Docker; no debe copiarse, importarse ni convertirse en variable de Vite
 ## Observabilidad y privacidad
 
 El backend emite cada minuto un agregado JSON de salas, ocupación, memoria, retraso máximo del tick,
-entradas, reanudaciones, desconexiones, señales sociales y carreras. El cliente solo puede reportar
+entradas, reanudaciones, desconexiones, señales sociales, carreras y altas, bajas y saludos de guías.
+El cliente solo puede reportar
 métricas cerradas de carga, primer movimiento, invitación y profundidad de sesión a 2, 5 y 10
 minutos; no existe un evento arbitrario. `map-ready` y la profundidad se separan por la ocupación
 humana que había al entrar (`1`, `2-3`, `4-8` o `9+`). Al terminar una sesión, el servidor agrega su
@@ -74,22 +79,23 @@ velocidad máxima en `<50%`, `50-80%` o `>80%`, separada por móvil/escritorio. 
 sala, tokens ni un identificador persistente de analítica. Los logs salen por stdout para que
 Dokploy aplique la retención operativa elegida por quien administra el servidor. Nginx no genera
 logs de acceso, evitando registrar IP, User-Agent, códigos de sala o identificadores de transporte.
+Las métricas de guías son únicamente contadores agregados (`guideAdded`, `guideRemoved` y
+`guideGreetings`): no incluyen identidades, ubicaciones ni datos adicionales del navegador.
 
 Los récords y fantasmas del manejo anterior permanecen en `localStorage`, pero v1.3 utiliza claves
 v2 nuevas para que los tiempos no mezclen físicas distintas. El juego avisa este reinicio una sola
 vez y no borra los datos anteriores.
 
-## Evaluación de v1.3 y guías
+## Piloto v1.4a de guías
 
-Primero se recopilarán siete días de referencia con v1.2 y siete días con v1.3; si hay menos de 50
-sesiones móviles, la ventana se extiende hasta 14 días. Se aprueba el manejo si al menos 7 de 10
-testers lo prefieren, las tasas de 5 y 10 minutos no caen más de 5%, los DNF no suben más de tres
-puntos y las correcciones por cada 100 ingresos no aumentan más de 20%.
+La bandera `GUIDES_ENABLED` permanece apagada por defecto. Al habilitarla, el servidor añade de forma
+gradual 3, 2 o 1 guías cuando hay respectivamente 1, 2 o 3 personas activas, y ninguna desde 4. Las
+guías usan los tres GeoJSON estáticos incluidos en la imagen de `realtime`; no abren sockets, no
+consumen `MAX_PLAYERS`, no aparecen en el contador humano y no entran a parrillas ni rankings.
 
-Las guías todavía no están implementadas ni existe una variable para habilitarlas. Solo se evaluarán
-para v1.4 cuando, con al menos 25 sesiones por grupo, la tasa de cinco minutos de quienes entran con
-1–3 humanos sea 20% relativamente menor que la de quienes entran con 4 o más. Esto mantiene cada
-experimento atribuible y evita disfrazar actividad artificial como jugadores reales.
+El piloto debe compararse durante 24–48 horas con el periodo anterior usando profundidad de sesión e
+interacciones humanas, además de los contadores agregados de guías. La etiqueta visible `GUÍA` evita
+presentarlas como personas reales. No se añadió ninguna dependencia externa ni persistencia.
 
 ## Verificación rápida
 
@@ -173,7 +179,8 @@ las cabeceras descritas por la guía de
    `docker-compose.yml`.
 2. Configura `PUBLIC_ORIGIN` con el origen HTTPS definitivo, sin una ruta final. Conserva
    `WORLD_ID=san-salvador`, `MAX_PLAYERS=32`, `LOBBY_CAPACITY=32`, `SNAPSHOT_HZ=10`,
-   `RESUME_TTL_MS=20000` y `LOG_LEVEL=info` mientras el juego use una sola réplica.
+   `RESUME_TTL_MS=20000` y `LOG_LEVEL=info` mientras el juego use una sola réplica. Para activar el
+   piloto v1.4a desde el primer despliegue, añade `GUIDES_ENABLED=true`.
 3. En Domains, asocia el dominio únicamente al servicio `web`, puerto de contenedor `80`, y activa
    HTTPS. No asocies un dominio ni un puerto público al servicio `realtime`.
 4. Despliega. Nginx conserva `Upgrade`, `Connection` y `X-Forwarded-Proto`, por lo que Socket.IO usa
@@ -198,9 +205,12 @@ host actual para WS/WSS, bloquea geolocalización, cámara y micrófono y evita 
 embebida en un frame.
 
 Dokploy debe ejecutar una sola réplica de `realtime`: paseos, invitaciones, carreras y tokens de
-reanudación viven únicamente en memoria. Un paseo se elimina cuando queda sin jugadores ni
+reanudación, así como las guías, viven únicamente en memoria. Un paseo se elimina cuando queda sin jugadores ni
 reservas de reanudación; cualquier reinicio o despliegue invalida todos los códigos. Escalar
 horizontalmente requiere primero un adaptador Socket.IO compartido y almacenamiento distribuido.
+
+El rollback operativo no requiere revertir código: cambia `GUIDES_ENABLED=false` y vuelve a desplegar
+o reinicia `realtime`. Los jugadores humanos, carreras y controles continúan funcionando sin guías.
 
 El Compose de producción usa `expose`, no `ports`, como recomienda la documentación de Domains de
 Dokploy. Al asociar el dominio, Dokploy añade su red de Traefik al servicio `web`; la red privada

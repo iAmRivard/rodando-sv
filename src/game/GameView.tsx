@@ -474,7 +474,8 @@ export default function GameView({
         pushSnapshot(buffer, player);
         playerBuffersRef.current.set(player.playerId, buffer);
       });
-      setOnlineCount(Math.max(payload.players.length, 1));
+      const humanCount = payload.players.filter((player) => player.actorType === 'human').length;
+      setOnlineCount(Math.max(humanCount, 1));
       setRace(payload.race);
       setBestTime(loadBestTime(payload.race.routeId));
       ghostPlaybackRef.current = {
@@ -509,7 +510,8 @@ export default function GameView({
       playerBuffersRef.current.forEach((_buffer, playerId) => {
         if (!activeRemoteIds.has(playerId)) playerBuffersRef.current.delete(playerId);
       });
-      setOnlineCount((current) => current === payload.players.length ? current : payload.players.length);
+      const humanCount = payload.players.filter((player) => player.actorType === 'human').length;
+      setOnlineCount((current) => current === humanCount ? current : humanCount);
     };
     const onPlayerLeft = (playerId: string) => {
       playerBuffersRef.current.delete(playerId);

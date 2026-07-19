@@ -5,6 +5,16 @@ const deployUrl = new URL(process.env.DEPLOY_URL ?? 'https://invalid.local');
 const timeoutMs = Number(process.env.SMOKE_TIMEOUT_MS ?? 15_000);
 const runFeatureSmoke = process.env.SMOKE_FEATURES === '1';
 const expectedRoomCapacity = Number(process.env.EXPECTED_LOBBY_CAPACITY ?? 32);
+const expectedGuidesEnabled = process.env.EXPECTED_GUIDES_ENABLED === '1';
+
+async function waitForCondition(label, predicate) {
+  const deadline = Date.now() + timeoutMs;
+  while (Date.now() < deadline) {
+    if (predicate()) return;
+    await new Promise((resolve) => setTimeout(resolve, 50));
+  }
+  throw new Error(`${label} timed out`);
+}
 
 assert.equal(
   deployUrl.protocol,
@@ -36,6 +46,16 @@ try {
   assert.equal(socket.io.engine.transport.name, 'websocket');
 
   if (runFeatureSmoke) {
+    let latestGuideSnapshot = null;
+    let guideGreeting = null;
+    socket.on('world:snapshot', (snapshot) => {
+      if (snapshot.players.some((player) => player.actorType === 'guide')) {
+        latestGuideSnapshot = snapshot;
+      }
+    });
+    socket.on('social:signal', (signal) => {
+      if (signal.playerId.startsWith('guide:')) guideGreeting = signal;
+    });
     const joinedPromise = new Promise((resolve, reject) => {
       const timer = setTimeout(() => reject(new Error('Secure world:join timed out')), timeoutMs);
       socket.once('world:joined', (payload) => {
@@ -57,13 +77,24 @@ try {
     assert.equal(joined.roomCapacity, expectedRoomCapacity);
     assert.equal(joined.race.modeId, 'ruta-relampago-v1');
     assert.match(joined.race.routeId, /^sprint-(?:centro|escalon|monumento)-v1$/);
+    const joinedHumanCount = joined.players.filter((player) => player.actorType === 'human').length;
+    if (expectedGuidesEnabled && joinedHumanCount < 4) {
+      socket.emit('client:metric', { name: 'map-ready', bucket: '<1s', device: 'desktop' });
+      await waitForCondition('Secure guide snapshot', () => latestGuideSnapshot !== null);
+      await waitForCondition('Secure guide greeting', () => guideGreeting !== null);
+      assert.ok(latestGuideSnapshot.players.some((player) => player.actorType === 'guide'));
+      assert.deepEqual(guideGreeting.action, { kind: 'quick-message', messageId: 'hello' });
+    }
 
     const signalPromise = new Promise((resolve, reject) => {
       const timer = setTimeout(() => reject(new Error('Secure social:signal timed out')), timeoutMs);
-      socket.once('social:signal', (payload) => {
+      const listener = (payload) => {
+        if (payload.playerId !== joined.selfId) return;
         clearTimeout(timer);
+        socket.off('social:signal', listener);
         resolve(payload);
-      });
+      };
+      socket.on('social:signal', listener);
     });
     socket.emit('social:action', { kind: 'quick-message', messageId: 'hello' });
     const signal = await signalPromise;
@@ -72,7 +103,7 @@ try {
   }
 
   process.stdout.write(
-    `WSS smoke passed for ${deployUrl.origin}${runFeatureSmoke ? ' with v1.3 feature checks' : ''}.\n`,
+    `WSS smoke passed for ${deployUrl.origin}${runFeatureSmoke ? ' with v1.4 feature checks' : ''}.\n`,
   );
 } finally {
   socket.disconnect();

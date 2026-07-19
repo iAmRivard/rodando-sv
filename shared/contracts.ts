@@ -22,6 +22,7 @@ export type QuickMessageId = (typeof QUICK_MESSAGE_IDS)[number];
 export type ClientMetricName = (typeof CLIENT_METRIC_NAMES)[number];
 export type ClientMetricBucket = (typeof CLIENT_METRIC_BUCKETS)[number];
 export type SessionDepthMilestone = (typeof SESSION_DEPTH_MILESTONES)[number];
+export type PlayerActorType = 'human' | 'guide';
 
 export interface JoinProfile {
   nickname: string;
@@ -75,6 +76,7 @@ export interface PlayerStateInput {
 
 export interface PlayerSnapshot {
   playerId: string;
+  actorType: PlayerActorType;
   nickname: string;
   body: CarBody;
   color: CarColor;

@@ -14,6 +14,7 @@ import { moveCoordinate } from '../../shared/geo.js';
 
 const baseSnapshot: PlayerSnapshot = {
   playerId: 'p1',
+  actorType: 'human',
   nickname: 'Ana',
   body: 'torogoz',
   color: 'cielo',
@@ -45,6 +46,14 @@ describe('profile sanitation', () => {
     ).toBeNull();
     expect(
       parseJoinProfile({ nickname: 'Luz', body: 'torogoz', color: '#fff' }),
+    ).toBeNull();
+    expect(
+      parseJoinProfile({
+        nickname: 'Luz',
+        body: 'torogoz',
+        color: 'bosque',
+        actorType: 'guide',
+      }),
     ).toBeNull();
   });
 
@@ -285,9 +294,21 @@ describe('server limits', () => {
     expect(config.lobbyCapacity).toBe(32);
     expect(config.snapshotHz).toBe(10);
     expect(config.resumeTtlMs).toBe(20_000);
+    expect(config.guidesEnabled).toBe(false);
     expect(config.logLevel).toBe('info');
 
     const constrained = loadServerConfig({ MAX_PLAYERS: '4', LOBBY_CAPACITY: '32' });
     expect(constrained.lobbyCapacity).toBe(4);
+  });
+
+  it('parses the guides feature flag conservatively', () => {
+    for (const value of ['1', 'true', 'TRUE', ' yes ', 'on']) {
+      expect(loadServerConfig({ GUIDES_ENABLED: value }).guidesEnabled).toBe(true);
+    }
+    for (const value of ['0', 'false', 'FALSE', ' no ', 'off']) {
+      expect(loadServerConfig({ GUIDES_ENABLED: value }).guidesEnabled).toBe(false);
+    }
+    expect(loadServerConfig({}).guidesEnabled).toBe(false);
+    expect(loadServerConfig({ GUIDES_ENABLED: 'enabled' }).guidesEnabled).toBe(false);
   });
 });

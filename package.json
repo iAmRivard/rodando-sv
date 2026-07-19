@@ -1,6 +1,6 @@
 {
   "name": "rodando-sv",
-  "version": "1.3.0",
+  "version": "1.4.0",
   "private": true,
   "type": "module",
   "license": "MIT",
@@ -15,7 +15,7 @@
     "typecheck": "tsc -p tsconfig.app.json --noEmit && tsc -p tsconfig.server.json --noEmit",
     "test:unit": "vitest run tests/unit",
     "test:integration": "vitest run tests/integration --no-file-parallelism",
-    "test:browser": "playwright test",
+    "test:browser": "node scripts/run-browser-tests.mjs",
     "test:docker": "node tests/docker/smoke.mjs",
     "test:wss": "node tests/docker/wss.mjs",
     "test:load": "node tests/docker/load.mjs",
