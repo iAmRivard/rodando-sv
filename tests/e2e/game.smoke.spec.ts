@@ -29,6 +29,7 @@ async function enterGame(
   await page.getByRole('button', { name: 'Salir a rodar', exact: true }).click();
 
   await expect(page.getByTestId('game-screen')).toBeVisible();
+  await expect(page.getByText('Nuevo manejo: tus récords empiezan de nuevo')).toBeVisible();
   await expect(page.getByTestId('map-container')).toBeVisible();
   await expect(page.locator('.maplibregl-canvas')).toBeVisible();
   await expect(page.getByText('© OpenStreetMap contributors')).toBeVisible();
@@ -95,6 +96,7 @@ async function driveJoystick(
 }
 
 test('personalización, sala, presencia, señales y serie funcionan', async ({ browser, page }, testInfo) => {
+  test.setTimeout(70_000);
   const suffix = `${testInfo.project.name}-${Date.now().toString(36)}`;
   const roomCode = await enterGame(page, `Maya-${suffix.slice(-8)}`, { customize: true });
   await expect(page.getByRole('button', { name: 'Invitar al paseo' })).toBeVisible();
@@ -166,6 +168,18 @@ test('personalización, sala, presencia, señales y serie funcionan', async ({ b
       expect(north.after.latitude).toBeGreaterThan(north.before.latitude);
       const south = await driveJoystick(page, { x: 0, y: 1 });
       expect(south.after.latitude).toBeLessThan(south.before.latitude);
+
+      const speedBeforeBrake = Number(await page.locator('.speed-readout__value').textContent());
+      const brakeBox = await brake.boundingBox();
+      await page.mouse.move(
+        brakeBox!.x + brakeBox!.width / 2,
+        brakeBox!.y + brakeBox!.height / 2,
+      );
+      await page.mouse.down();
+      await page.waitForTimeout(350);
+      const speedAfterBrake = Number(await page.locator('.speed-readout__value').textContent());
+      await page.mouse.up();
+      expect(speedAfterBrake).toBeLessThan(speedBeforeBrake);
     } else {
       await page.keyboard.down('w');
       await page.waitForTimeout(550);
@@ -186,6 +200,30 @@ test('personalización, sala, presencia, señales y serie funcionan', async ({ b
     await expect(page.getByTestId('race-panel')).toHaveAttribute('data-race-state', /countdown|running/);
     await expect(page.getByTestId('race-leave')).toBeVisible();
     await expect(secondPage.getByTestId('race-leave')).toBeVisible();
+    await expect(page.getByTestId('race-panel')).toHaveAttribute('data-race-state', 'running');
+
+    const checkpoint = page.getByTestId('race-panel');
+    if (testInfo.project.name.includes('mobile')) {
+      const joystickBox = await page.locator('.joystick').boundingBox();
+      const centerX = joystickBox!.x + joystickBox!.width / 2;
+      const centerY = joystickBox!.y + joystickBox!.height / 2;
+      const radius = Math.min(joystickBox!.width, joystickBox!.height) * 0.38;
+      await page.mouse.move(centerX, centerY);
+      await page.mouse.down();
+      await page.mouse.move(centerX + radius, centerY + radius * 0.05, { steps: 5 });
+      try {
+        await expect(checkpoint).toContainText('Puertas 2/6', { timeout: 14_000 });
+      } finally {
+        await page.mouse.up();
+      }
+    } else {
+      await page.keyboard.down('w');
+      try {
+        await expect(checkpoint).toContainText('Puertas 2/6', { timeout: 14_000 });
+      } finally {
+        await page.keyboard.up('w');
+      }
+    }
   } finally {
     await secondContext.close();
   }

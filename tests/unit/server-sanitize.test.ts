@@ -139,7 +139,7 @@ describe('movement validation', () => {
         longitude: farLongitude,
         latitude: farLatitude,
         heading: 90,
-        speed: 34,
+        speed: 38,
         clientTime: 1_100,
       },
       1_100,
@@ -183,12 +183,46 @@ describe('movement validation', () => {
         longitude: baseSnapshot.longitude,
         latitude: baseSnapshot.latitude,
         heading: 0,
-        speed: 35,
+        speed: 39,
         clientTime: 1_100,
       },
       1_100,
     );
     expect(tooFast).toMatchObject({ kind: 'corrected', correction: { reason: 'speed' } });
+  });
+
+  it('accepts 38 m/s and rejects 39 m/s', () => {
+    const anchor = {
+      snapshot: baseSnapshot,
+      lastSequence: 4,
+      lastAcceptedAt: 1_000,
+      movementCreditMeters: 5,
+    };
+
+    expect(validateMovement(
+      anchor,
+      {
+        seq: 5,
+        longitude: baseSnapshot.longitude,
+        latitude: baseSnapshot.latitude,
+        heading: 0,
+        speed: 38,
+        clientTime: 1_100,
+      },
+      1_100,
+    ).kind).toBe('accepted');
+    expect(validateMovement(
+      anchor,
+      {
+        seq: 5,
+        longitude: baseSnapshot.longitude,
+        latitude: baseSnapshot.latitude,
+        heading: 0,
+        speed: 39,
+        clientTime: 1_100,
+      },
+      1_100,
+    )).toMatchObject({ kind: 'corrected', correction: { reason: 'speed' } });
   });
 
   it('does not renew the five meter tolerance on a sustained packet stream', () => {
@@ -212,7 +246,7 @@ describe('movement validation', () => {
           longitude: coordinate[0],
           latitude: coordinate[1],
           heading: 90,
-          speed: 34,
+          speed: 38,
           clientTime: now,
         },
         now,
@@ -225,8 +259,8 @@ describe('movement validation', () => {
       acceptedDistance += 5;
     }
 
-    expect(acceptedDistance).toBeLessThanOrEqual(345);
-    expect(acceptedDistance).toBeGreaterThan(320);
+    expect(acceptedDistance).toBeLessThanOrEqual(385);
+    expect(acceptedDistance).toBeGreaterThan(360);
   });
 });
 

@@ -14,13 +14,20 @@ import type {
   WorldJoined,
 } from '../shared/contracts.js';
 import { distanceMeters } from '../shared/geo.js';
-import { RACE_HEAT_CAPACITY, SOCIAL_CONFIG } from '../shared/world.js';
+import {
+  MAX_PLAYER_SPEED_MPS,
+  RACE_HEAT_CAPACITY,
+  SOCIAL_CONFIG,
+} from '../shared/world.js';
 import type { ServerConfig } from './config.js';
 import type { Logger } from './logger.js';
 import {
   AnonymousMetrics,
   clientMetricDeduplicationKey,
+  entryOccupancyBucket,
+  type EntryOccupancyBucket,
   type OperationalAggregate,
+  type SessionDevice,
 } from './metrics.js';
 import { validateMovement } from './movement.js';
 import { SlidingWindowRateLimiter } from './rate-limit.js';
@@ -55,6 +62,9 @@ interface ActivePlayer {
   lastHornAt: number;
   lastQuickMessageAt: number;
   seenMetricKeys: Set<string>;
+  entryOccupancy: EntryOccupancyBucket;
+  device: SessionDevice | null;
+  maximumObservedSpeedMps: number;
 }
 
 interface DetachedSession {
@@ -70,6 +80,9 @@ interface DetachedSession {
   lastHornAt: number;
   lastQuickMessageAt: number;
   seenMetricKeys: Set<string>;
+  entryOccupancy: EntryOccupancyBucket;
+  device: SessionDevice | null;
+  maximumObservedSpeedMps: number;
   expiresAt: number;
 }
 
@@ -102,6 +115,7 @@ export interface WorldHealth {
   metrics: {
     activity: ReturnType<AnonymousMetrics['getActivity']>;
     client: ReturnType<AnonymousMetrics['getClientAggregates']>;
+    sessionMaximumSpeed: ReturnType<AnonymousMetrics['getSessionSpeedAggregates']>;
   };
   rssBytes: number;
   tickLagMs: number;
@@ -267,6 +281,7 @@ export class GameWorld {
       metrics: {
         activity: this.metrics.getActivity(),
         client: this.metrics.getClientAggregates(),
+        sessionMaximumSpeed: this.metrics.getSessionSpeedAggregates(),
       },
       rssBytes: process.memoryUsage().rss,
       tickLagMs: Math.round(this.lastTickLagMs),
@@ -331,7 +346,7 @@ export class GameWorld {
         this.activate(socket, active, room, true);
         return;
       }
-      this.sessions.delete(resumable.resumeToken);
+      this.expireSession(resumable, now);
     }
 
     const reservationCredit = supersededSession ? 1 : 0;
@@ -389,6 +404,9 @@ export class GameWorld {
       lastHornAt: Number.NEGATIVE_INFINITY,
       lastQuickMessageAt: Number.NEGATIVE_INFINITY,
       seenMetricKeys: new Set(),
+      entryOccupancy: entryOccupancyBucket(room.activePlayerIds.size + 1),
+      device: null,
+      maximumObservedSpeedMps: 0,
     };
     this.activate(socket, active, room, false);
   }
@@ -455,6 +473,10 @@ export class GameWorld {
       return;
     }
 
+    const previousCoordinate: [number, number] = [
+      player.snapshot.longitude,
+      player.snapshot.latitude,
+    ];
     const result = validateMovement(
       {
         snapshot: player.snapshot,
@@ -475,8 +497,12 @@ export class GameWorld {
     player.lastSequence = result.sequence;
     player.lastAcceptedAt = now;
     player.movementCreditMeters = result.movementCreditMeters;
+    player.maximumObservedSpeedMps = Math.max(
+      player.maximumObservedSpeedMps,
+      Math.abs(result.snapshot.speed),
+    );
     const before = room.race.getState();
-    if (room.race.onPlayerMovement(player.snapshot, now)) {
+    if (room.race.onPlayerMovement(player.snapshot, now, previousCoordinate)) {
       this.observeRaceTransition(before, room.race.getState());
       this.broadcastRaceState(room);
     }
@@ -573,10 +599,12 @@ export class GameWorld {
     if (!player) return;
     const metric = parseClientMetric(rawMetric);
     if (!metric) return;
+    if (player.device !== null && player.device !== metric.device) return;
+    if (player.device === null) player.device = metric.device;
     const key = clientMetricDeduplicationKey(metric);
     if (player.seenMetricKeys.has(key)) return;
     player.seenMetricKeys.add(key);
-    this.metrics.recordClient(metric);
+    this.metrics.recordClient(metric, player.entryOccupancy);
   }
 
   private handleDisconnect(socket: GameSocket): void {
@@ -604,6 +632,9 @@ export class GameWorld {
       lastHornAt: player.lastHornAt,
       lastQuickMessageAt: player.lastQuickMessageAt,
       seenMetricKeys: new Set(player.seenMetricKeys),
+      entryOccupancy: player.entryOccupancy,
+      device: player.device,
+      maximumObservedSpeedMps: player.maximumObservedSpeedMps,
       expiresAt,
     });
     this.rooms.detach(room, playerId);
@@ -619,7 +650,14 @@ export class GameWorld {
   }
 
   private expireSession(session: DetachedSession, now: number): void {
-    this.sessions.delete(session.resumeToken);
+    if (!this.sessions.delete(session.resumeToken)) return;
+    if (session.device) {
+      this.metrics.recordSessionMaximumSpeed(
+        session.device,
+        session.maximumObservedSpeedMps,
+        MAX_PLAYER_SPEED_MPS,
+      );
+    }
     const room = this.rooms.get(session.roomCode);
     if (!room) return;
     const version = room.race.version;

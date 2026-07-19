@@ -3,6 +3,7 @@ import { normalizeHeading } from '../../shared/geo';
 import type { DriveInput } from './movement';
 
 export const JOYSTICK_DEADZONE = 0.14;
+export const JOYSTICK_FULL_THROTTLE_RADIUS = 0.75;
 
 function clamp(value: number, minimum: number, maximum: number): number {
   return Math.min(Math.max(value, minimum), maximum);
@@ -20,7 +21,8 @@ export function screenVectorToDriveInput(
   }
 
   const magnitude = clamp(
-    (length - JOYSTICK_DEADZONE) / (1 - JOYSTICK_DEADZONE),
+    (length - JOYSTICK_DEADZONE)
+      / (JOYSTICK_FULL_THROTTLE_RADIUS - JOYSTICK_DEADZONE),
     0,
     1,
   );

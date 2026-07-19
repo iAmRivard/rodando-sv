@@ -21,12 +21,12 @@ export interface DriveInput {
 export const VEHICLE_PHYSICS = {
   maxForwardSpeed: MAX_PLAYER_SPEED_MPS,
   maxReverseSpeed: 8,
-  forwardAcceleration: 12,
+  forwardAcceleration: 15,
   reverseAcceleration: 5.5,
-  brakeDeceleration: 18,
-  rollingDeceleration: 2.6,
-  turnRateDegrees: 92,
-  touchTurnRateDegrees: 300,
+  brakeDeceleration: 23,
+  rollingDeceleration: 3.2,
+  turnRateDegrees: 104,
+  touchTurnRateDegrees: 330,
 } as const;
 
 function approach(value: number, target: number, amount: number): number {

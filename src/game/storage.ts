@@ -3,9 +3,9 @@ import { CAR_BODIES, CAR_COLORS, type JoinProfile } from '../../shared/contracts
 const PROFILE_KEY = 'rodando-sv:profile';
 const SESSION_KEY = 'rodando-sv:session:v1';
 const LEGACY_RESUME_TOKEN_KEY = 'rodando-sv:resume-token';
-const ROUTE_BESTS_KEY = 'rodando-sv:route-bests:v1';
-const ROUTE_GHOSTS_KEY = 'rodando-sv:route-ghosts:v1';
-const LEGACY_CENTRO_BEST_KEY = 'rodando-sv:sprint-centro-v1:best';
+const ROUTE_BESTS_KEY = 'rodando-sv:route-bests:v2';
+const ROUTE_GHOSTS_KEY = 'rodando-sv:route-ghosts:v2';
+const DRIVING_MODEL_NOTICE_KEY = 'rodando-sv:driving-model:v2-notice-seen';
 
 export const MAX_GHOST_SAMPLES = 500;
 
@@ -148,17 +148,17 @@ export function saveSession(resumeToken: string, roomCode: string): void {
 }
 
 function loadRouteBests(): RouteBests {
-  const bests = readRecord<number>(ROUTE_BESTS_KEY);
-  const legacyCentro = Number(localStorage.getItem(LEGACY_CENTRO_BEST_KEY));
-  if (
-    Number.isFinite(legacyCentro)
-    && legacyCentro > 0
-    && !(Number.isFinite(bests['sprint-centro-v1']) && bests['sprint-centro-v1'] > 0)
-  ) {
-    bests['sprint-centro-v1'] = legacyCentro;
-    localStorage.setItem(ROUTE_BESTS_KEY, JSON.stringify(bests));
+  return readRecord<number>(ROUTE_BESTS_KEY);
+}
+
+export function claimDrivingModelNotice(): boolean {
+  try {
+    if (localStorage.getItem(DRIVING_MODEL_NOTICE_KEY) === '1') return false;
+    localStorage.setItem(DRIVING_MODEL_NOTICE_KEY, '1');
+    return true;
+  } catch {
+    return true;
   }
-  return bests;
 }
 
 export function loadBestTime(routeId: string): number | null {

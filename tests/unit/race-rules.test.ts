@@ -1,5 +1,9 @@
 import { describe, expect, it } from 'vitest';
-import { createRaceGrid, RaceManager } from '../../server/race.js';
+import {
+  createRaceGrid,
+  RaceManager,
+  segmentIntersectsRaceGate,
+} from '../../server/race.js';
 import type { PlayerSnapshot, RaceGate } from '../../shared/contracts.js';
 import { distanceMeters, moveCoordinate } from '../../shared/geo.js';
 import { RACE_ROUTES, type RaceRouteDefinition } from '../../shared/world.js';
@@ -110,6 +114,54 @@ describe('ruta relámpago race state', () => {
     expect(race.getState().participants[0]!.checkpoint).toBe(1);
     race.onPlayerMovement(player('ana', gateOne), 6_000);
     expect(race.getState().participants[0]!.checkpoint).toBe(2);
+  });
+
+  it('detects a gate crossed between updates even when both endpoints are outside', () => {
+    const beforeGate = moveCoordinate(gateOne, 270, 12);
+    const afterGate = moveCoordinate(gateOne, 90, 12);
+
+    expect(segmentIntersectsRaceGate(beforeGate, afterGate, gates[1]!)).toBe(true);
+    expect(
+      segmentIntersectsRaceGate(beforeGate, beforeGate, gates[1]!),
+    ).toBe(false);
+
+    const race = manager();
+    const ana = player('ana');
+    race.join(ana, 0);
+    lockAndStart(race, new Map([['ana', ana]]));
+
+    expect(
+      race.onPlayerMovement(player('ana', afterGate), 5_500, beforeGate),
+    ).toBe(true);
+    expect(race.getState().participants[0]!.checkpoint).toBe(2);
+  });
+
+  it('accepts at most the next gate when one segment crosses multiple gates', () => {
+    const afterAllGates = moveCoordinate(start, 90, 52);
+    const race = manager();
+    const ana = player('ana');
+    race.join(ana, 0);
+    lockAndStart(race, new Map([['ana', ana]]));
+
+    expect(
+      race.onPlayerMovement(player('ana', afterAllGates), 5_500, start),
+    ).toBe(true);
+    expect(race.getState().participants[0]!.checkpoint).toBe(2);
+    expect(race.getState().participants[0]!.status).toBe('racing');
+  });
+
+  it('does not accept a later gate unless the segment crosses the next one in order', () => {
+    const afterGateOne = moveCoordinate(start, 90, 30);
+    const afterGateTwo = moveCoordinate(start, 90, 52);
+    const race = manager();
+    const ana = player('ana');
+    race.join(ana, 0);
+    lockAndStart(race, new Map([['ana', ana]]));
+
+    expect(
+      race.onPlayerMovement(player('ana', afterGateTwo), 5_500, afterGateOne),
+    ).toBe(false);
+    expect(race.getState().participants[0]!.checkpoint).toBe(1);
   });
 
   it('accepts a lobby of subscriptions while exposing only twelve racers per heat', () => {

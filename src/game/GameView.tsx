@@ -41,6 +41,7 @@ import { idleDriveInput, stepVehicle, type VehicleState } from './movement';
 import { bindSocialKeyboard } from './social';
 import {
   MAX_GHOST_SAMPLES,
+  claimDrivingModelNotice,
   clearSession,
   loadBestTime,
   loadLegacyResumeToken,
@@ -456,7 +457,11 @@ export default function GameView({
       onRoomResolved(payload.roomCode);
       replaceRoomCodeInUrl(payload.roomCode);
       saveSession(payload.resumeToken, payload.roomCode);
-      if (fallbackFromRoomRef.current) {
+      if (claimDrivingModelNotice()) {
+        setRoomNotice('Nuevo manejo: tus récords empiezan de nuevo');
+        if (noticeTimerRef.current !== undefined) window.clearTimeout(noticeTimerRef.current);
+        noticeTimerRef.current = window.setTimeout(() => setRoomNotice(''), 6_500);
+      } else if (fallbackFromRoomRef.current) {
         setRoomNotice('Entraste a otro paseo público.');
         if (noticeTimerRef.current !== undefined) window.clearTimeout(noticeTimerRef.current);
         noticeTimerRef.current = window.setTimeout(() => setRoomNotice(''), 5_500);

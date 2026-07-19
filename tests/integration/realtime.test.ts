@@ -6,6 +6,7 @@ import type {
   ClientToServerEvents,
   JoinProfile,
   PlayerCorrection,
+  RaceGate,
   RaceState,
   ServerToClientEvents,
   SocialSignal,
@@ -33,6 +34,19 @@ function timeout<T>(label: string, ms = 2_500): Promise<T> {
   });
 }
 
+async function waitForCondition(
+  label: string,
+  predicate: () => boolean,
+  ms = 2_500,
+): Promise<void> {
+  const deadline = Date.now() + ms;
+  while (Date.now() < deadline) {
+    if (predicate()) return;
+    await new Promise<void>((resolve) => setTimeout(resolve, 20));
+  }
+  throw new Error(`Timed out waiting for ${label}`);
+}
+
 async function startServer(
   maxPlayers = 4,
   joinTimeoutMs = 10_000,
@@ -42,6 +56,7 @@ async function startServer(
   raceStart?: [number, number],
   lobbyCapacity = Math.min(maxPlayers, 32),
   roomCodeFactory?: () => string,
+  raceGates?: RaceGate[],
 ): Promise<{ service: RealtimeServer; url: string }> {
   const firstSpawn = SPAWN_POINTS[0]!;
   const secondAvailableSpawn = SPAWN_POINTS[2]!;
@@ -67,7 +82,7 @@ async function startServer(
       roomCodeFactory,
       joinTimeoutMs,
       race: {
-        gates: [
+        gates: raceGates ?? [
           {
             index: 0,
             center: testStart,
@@ -321,6 +336,56 @@ describe('realtime world', () => {
     expect(state.standings[0]!.playerId).toBe(joined.selfId);
   });
 
+  it('finishes a sprint at 38 m/s when a delayed update sweeps across the gate', async () => {
+    const start: [number, number] = [
+      SPAWN_POINTS[0]!.longitude,
+      SPAWN_POINTS[0]!.latitude,
+    ];
+    const finish = moveCoordinate(start, 90, 14);
+    const afterFinish = moveCoordinate(start, 90, 18);
+    const { url } = await startServer(
+      1,
+      10_000,
+      null,
+      500,
+      () => 0,
+      start,
+      1,
+      undefined,
+      [
+        { index: 0, center: start, radiusMeters: 2 },
+        { index: 1, center: finish, radiusMeters: 2 },
+      ],
+    );
+    const socket = await connect(url);
+    await join(socket, ana);
+    const grid = waitForCorrection(socket);
+    socket.emit('race:join');
+    await grid;
+    await waitForRace(socket, (state) => state.status === 'running');
+
+    let unexpectedCorrections = 0;
+    socket.on('player:correction', () => {
+      unexpectedCorrections += 1;
+    });
+    await new Promise<void>((resolve) => setTimeout(resolve, 480));
+    const results = waitForRace(
+      socket,
+      (state) => state.status === 'results' && state.participants[0]?.status === 'finished',
+    );
+    socket.emit('player:state', {
+      seq: 0,
+      longitude: afterFinish[0],
+      latitude: afterFinish[1],
+      heading: 90,
+      speed: 38,
+      clientTime: Date.now(),
+    });
+
+    expect((await results).standings).toHaveLength(1);
+    expect(unexpectedCorrections).toBe(0);
+  });
+
   it('expires idle sockets, never snapshots them and leaves capacity reusable', async () => {
     const { url } = await startServer(2, 120);
     const playerSocket = await connect(url);
@@ -442,7 +507,7 @@ describe('realtime world', () => {
   });
 
   it('resumes the same heat when a reserved disconnection crosses the start', async () => {
-    const { url } = await startServer(2, 10_000, null, 800);
+    const { service, url } = await startServer(2, 10_000, null, 800);
     const socket = await connect(url);
     const joined = await join(socket, ana);
     const gridCorrection = waitForCorrection(socket);
@@ -450,7 +515,10 @@ describe('realtime world', () => {
     await gridCorrection;
     socket.disconnect();
 
-    await new Promise<void>((resolve) => setTimeout(resolve, 300));
+    await waitForCondition(
+      'reserved heat to start',
+      () => service.world.rooms.rooms[0]?.race.getState().status === 'running',
+    );
     const resumedSocket = await connect(url);
     const resumed = await join(resumedSocket, {
       ...ana,
@@ -739,7 +807,7 @@ describe('realtime world', () => {
     expect(health.metrics.activity).toMatchObject({ socialSignals: 1, socialRejected: 1 });
     expect(health.metrics.client).toEqual(
       expect.arrayContaining([
-        expect.objectContaining({ name: 'map-ready', count: 1 }),
+        expect.objectContaining({ name: 'map-ready', entryOccupancy: '1', count: 1 }),
         expect.objectContaining({ name: 'invite-shared', count: 1 }),
         expect.objectContaining({
           name: 'session-depth',
@@ -754,5 +822,66 @@ describe('realtime world', () => {
       ]),
     );
     expect(thirdSignals).toBe(0);
+  });
+
+  it('preserves the entry cohort and maximum speed across a short reconnection', async () => {
+    const { url } = await startServer(2, 10_000, null, 100);
+    const first = await connect(url);
+    const firstJoin = await join(first, ana);
+    first.emit('client:metric', {
+      name: 'map-ready',
+      bucket: '1-3s',
+      device: 'mobile',
+    });
+    first.emit('player:state', {
+      seq: 0,
+      longitude: firstJoin.spawn.longitude,
+      latitude: firstJoin.spawn.latitude,
+      heading: firstJoin.spawn.heading,
+      speed: 30,
+      clientTime: Date.now(),
+    });
+    await new Promise<void>((resolve) => setTimeout(resolve, 30));
+    first.disconnect();
+
+    const returning = await connect(url);
+    const resumed = await join(returning, {
+      ...ana,
+      resumeToken: firstJoin.resumeToken,
+    });
+    expect(resumed).toMatchObject({ resumed: true, selfId: firstJoin.selfId });
+    returning.emit('client:metric', {
+      name: 'session-depth',
+      milestone: '5m',
+      device: 'mobile',
+    });
+    await new Promise<void>((resolve) => setTimeout(resolve, 30));
+    returning.disconnect();
+    await new Promise<void>((resolve) => setTimeout(resolve, 180));
+
+    const health = await (await fetch(`${url}/healthz`)).json() as {
+      metrics: {
+        client: Array<{ name: string; entryOccupancy: string | null; count: number }>;
+        sessionMaximumSpeed: Array<{ device: string; bucket: string; count: number }>;
+      };
+    };
+    expect(health.metrics.client).toEqual(expect.arrayContaining([
+      expect.objectContaining({ name: 'map-ready', entryOccupancy: '1', count: 1 }),
+      expect.objectContaining({
+        name: 'session-depth',
+        entryOccupancy: '1',
+        count: 1,
+      }),
+    ]));
+    expect(health.metrics.sessionMaximumSpeed).toContainEqual({
+      device: 'mobile',
+      bucket: '50-80%',
+      count: 1,
+    });
+    const anonymousMetrics = JSON.stringify(health.metrics);
+    expect(anonymousMetrics).not.toContain('Ana');
+    expect(anonymousMetrics).not.toContain(firstJoin.selfId);
+    expect(anonymousMetrics).not.toContain(firstJoin.resumeToken);
+    expect(anonymousMetrics).not.toContain(String(firstJoin.spawn.longitude));
   });
 });

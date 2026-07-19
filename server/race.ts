@@ -128,25 +128,30 @@ export function createRaceGrid(
 }
 
 function projectToLocalMeters(
-  coordinate: [number, number],
-  referenceLatitude: number,
+  coordinate: readonly [number, number],
+  reference: readonly [number, number],
 ): [number, number] {
   const earthRadius = 6_371_000;
   return [
-    earthRadius * toRadians(coordinate[0]) * Math.cos(toRadians(referenceLatitude)),
-    earthRadius * toRadians(coordinate[1]),
+    earthRadius *
+      toRadians(coordinate[0] - reference[0]) *
+      Math.cos(toRadians(reference[1])),
+    earthRadius * toRadians(coordinate[1] - reference[1]),
   ];
 }
 
 function distanceToSegmentMeters(
-  point: [number, number],
-  start: [number, number],
-  end: [number, number],
+  point: readonly [number, number],
+  start: readonly [number, number],
+  end: readonly [number, number],
 ): number {
-  const referenceLatitude = (point[1] + start[1] + end[1]) / 3;
-  const p = projectToLocalMeters(point, referenceLatitude);
-  const a = projectToLocalMeters(start, referenceLatitude);
-  const b = projectToLocalMeters(end, referenceLatitude);
+  const reference: [number, number] = [
+    point[0],
+    (point[1] + start[1] + end[1]) / 3,
+  ];
+  const p = projectToLocalMeters(point, reference);
+  const a = projectToLocalMeters(start, reference);
+  const b = projectToLocalMeters(end, reference);
   const dx = b[0] - a[0];
   const dy = b[1] - a[1];
   const lengthSquared = dx * dx + dy * dy;
@@ -156,6 +161,19 @@ function distanceToSegmentMeters(
     Math.max(0, ((p[0] - a[0]) * dx + (p[1] - a[1]) * dy) / lengthSquared),
   );
   return Math.hypot(p[0] - (a[0] + t * dx), p[1] - (a[1] + t * dy));
+}
+
+/**
+ * Detecta una puerta atravesada entre dos estados aceptados por el servidor.
+ * La distancia se calcula en un plano local para evitar perder checkpoints
+ * cuando un paquete llega tarde y ambos extremos quedan fuera del radio.
+ */
+export function segmentIntersectsRaceGate(
+  start: readonly [number, number],
+  end: readonly [number, number],
+  gate: RaceGate,
+): boolean {
+  return distanceToSegmentMeters(gate.center, start, end) <= gate.radiusMeters;
 }
 
 export function distanceToRaceCorridorMeters(
@@ -418,7 +436,11 @@ export class RaceManager {
     this.leave(playerId, now);
   }
 
-  onPlayerMovement(player: PublicPlayer, now: number): boolean {
+  onPlayerMovement(
+    player: PublicPlayer,
+    now: number,
+    previousCoordinate?: readonly [number, number],
+  ): boolean {
     if (this.status !== 'running' || this.startsAt === null) return false;
     const participant = this.current.find((entry) => entry.playerId === player.playerId);
     if (!participant || participant.status !== 'racing') return false;
@@ -442,7 +464,11 @@ export class RaceManager {
     this.offCorridorSince.delete(player.playerId);
 
     const nextGate = this.gates[participant.checkpoint];
-    if (!nextGate || distanceMeters(coordinate, nextGate.center) > nextGate.radiusMeters) {
+    if (!nextGate) return false;
+    const crossedNextGate = previousCoordinate
+      ? segmentIntersectsRaceGate(previousCoordinate, coordinate, nextGate)
+      : distanceMeters(coordinate, nextGate.center) <= nextGate.radiusMeters;
+    if (!crossedNextGate) {
       return false;
     }
 
