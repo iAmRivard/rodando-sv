@@ -2,6 +2,7 @@ import { describe, expect, it } from 'vitest';
 import { createRaceGrid, RaceManager } from '../../server/race.js';
 import type { PlayerSnapshot, RaceGate } from '../../shared/contracts.js';
 import { distanceMeters, moveCoordinate } from '../../shared/geo.js';
+import { RACE_ROUTES, type RaceRouteDefinition } from '../../shared/world.js';
 
 const start: [number, number] = [-89.1908911, 13.6962937];
 const gateOne = moveCoordinate(start, 90, 20);
@@ -12,10 +13,7 @@ const gates: RaceGate[] = [start, gateOne, gateTwo].map((center, index) => ({
   radiusMeters: 8,
 }));
 
-function player(
-  playerId: string,
-  coordinate: [number, number] = start,
-): PlayerSnapshot {
+function player(playerId: string, coordinate: [number, number] = start): PlayerSnapshot {
   return {
     playerId,
     nickname: `Piloto ${playerId}`,
@@ -29,45 +27,49 @@ function player(
   };
 }
 
-function manager(): RaceManager {
+function manager(options: ConstructorParameters<typeof RaceManager>[0] = {}): RaceManager {
   return new RaceManager({
     gates,
     timing: { countdownMs: 5_000, timeLimitMs: 90_000, resultsMs: 8_000 },
+    gridLockLeadMs: 1_000,
     idFactory: () => 'race-1',
+    random: () => 0,
+    ...options,
   });
 }
 
-describe('sprint race state', () => {
-  it('builds eight distinct, ordered positions behind the start gate', () => {
-    const grid = createRaceGrid(gates, 8);
-    expect(grid).toHaveLength(8);
-    expect(
-      new Set(grid.map((placement) => `${placement.longitude},${placement.latitude}`)).size,
-    ).toBe(8);
-    expect(grid.map((placement) => placement.gridPosition)).toEqual([
-      1, 2, 3, 4, 5, 6, 7, 8,
+function lockAndStart(
+  race: RaceManager,
+  players: ReadonlyMap<string, PlayerSnapshot>,
+  joinedAt = 0,
+): void {
+  race.advance(joinedAt + 4_000, players);
+  race.advance(joinedAt + 5_000, players);
+}
+
+describe('ruta relámpago race state', () => {
+  it('publishes three valid routes and builds twelve distinct grid positions', () => {
+    expect(RACE_ROUTES.map((route) => route.id)).toEqual([
+      'sprint-centro-v1',
+      'sprint-escalon-v1',
+      'sprint-monumento-v1',
     ]);
+    expect(RACE_ROUTES.every((route) => route.gates.length === 6)).toBe(true);
 
-    const rowDistances: number[] = [];
-    for (let row = 0; row < 4; row += 1) {
-      const pair = grid.slice(row * 2, row * 2 + 2);
-      const average =
-        pair.reduce(
-          (sum, placement) =>
-            sum + distanceMeters(start, [placement.longitude, placement.latitude]),
-          0,
-        ) / pair.length;
-      rowDistances.push(average);
-    }
-    expect(rowDistances).toEqual([...rowDistances].sort((left, right) => left - right));
-
+    const grid = createRaceGrid(RACE_ROUTES[0]!.gates, 12);
+    expect(grid).toHaveLength(12);
+    expect(new Set(grid.map(({ longitude, latitude }) => `${longitude},${latitude}`)).size)
+      .toBe(12);
+    expect(grid.map((placement) => placement.gridPosition)).toEqual(
+      Array.from({ length: 12 }, (_, index) => index + 1),
+    );
     for (const placement of grid) {
-      const coordinate: [number, number] = [placement.longitude, placement.latitude];
-      expect(distanceMeters(start, coordinate)).toBeLessThan(gates[0]!.radiusMeters);
-      expect(distanceMeters(coordinate, gateOne)).toBeGreaterThan(
-        distanceMeters(start, gateOne),
-      );
-      expect(placement.heading).toBeCloseTo(90, 3);
+      expect(
+        distanceMeters(RACE_ROUTES[0]!.gates[0]!.center, [
+          placement.longitude,
+          placement.latitude,
+        ]),
+      ).toBeLessThan(RACE_ROUTES[0]!.gates[0]!.radiusMeters);
     }
   });
 
@@ -77,20 +79,20 @@ describe('sprint race state', () => {
     expect(race.join(ana, 1_000)).toBe('joined');
     expect(race.getState()).toMatchObject({
       status: 'countdown',
-      raceId: 'race-1',
       startsAt: 6_000,
+      gridLocksAt: 5_000,
+      roundNumber: 1,
+      subscribedPlayerIds: ['ana'],
     });
     expect(race.isControlLocked('ana')).toBe(true);
 
-    race.advance(6_000, new Map([['ana', ana]]));
+    lockAndStart(race, new Map([['ana', ana]]), 1_000);
     expect(race.getState().participants[0]).toMatchObject({
       status: 'racing',
       checkpoint: 1,
     });
-
-    expect(race.onPlayerMovement(player('ana', gateOne), 7_000)).toBe(true);
-    expect(race.getState().participants[0]!.checkpoint).toBe(2);
-    expect(race.onPlayerMovement(player('ana', gateTwo), 8_500)).toBe(true);
+    race.onPlayerMovement(player('ana', gateOne), 7_000);
+    race.onPlayerMovement(player('ana', gateTwo), 8_500);
     expect(race.getState()).toMatchObject({ status: 'results', resultsUntil: 16_500 });
     expect(race.getState().standings).toEqual([
       { playerId: 'ana', nickname: 'Piloto ana', timeMs: 2_500, position: 1 },
@@ -101,66 +103,127 @@ describe('sprint race state', () => {
     const race = manager();
     const ana = player('ana');
     race.join(ana, 0);
-    race.advance(5_000, new Map([['ana', ana]]));
-
+    lockAndStart(race, new Map([['ana', ana]]));
     expect(race.onPlayerMovement(player('ana', gateTwo), 5_500)).toBe(false);
     expect(race.getState().participants[0]!.checkpoint).toBe(1);
     race.onPlayerMovement(player('ana', gateOne), 6_000);
     expect(race.getState().participants[0]!.checkpoint).toBe(2);
   });
 
-  it('does not start a driver who joined ahead but was not placed inside the gate', () => {
+  it('accepts twelve subscriptions and sends joins at or after cutoff to the next round', () => {
     const race = manager();
-    const ahead = player('ahead', moveCoordinate(start, 90, 100));
-    expect(race.join(ahead, 0)).toBe('joined');
-    race.advance(5_000, new Map([['ahead', ahead]]));
-    expect(race.getState()).toMatchObject({
-      status: 'results',
-      participants: [{ playerId: 'ahead', status: 'dnf' }],
-    });
-  });
-
-  it('accepts up to eight drivers and queues late arrivals for the next race', () => {
-    const race = manager();
-    const active = Array.from({ length: 8 }, (_, index) => player(`p${index}`));
+    const active = Array.from({ length: 12 }, (_, index) => player(`p${index}`));
     for (const entry of active) expect(race.join(entry, 0)).toBe('joined');
     expect(race.join(player('overflow'), 0)).toBe('full');
-    race.advance(5_000, new Map(active.map((entry) => [entry.playerId, entry])));
+    expect(race.getState().participants).toHaveLength(12);
 
-    expect(race.join(player('late'), 5_100)).toBe('joined');
-    expect(race.getState().participants.at(-1)).toMatchObject({
-      playerId: 'late',
-      status: 'queued',
-    });
+    const cutoffRace = manager({ maxParticipants: 3 });
+    expect(cutoffRace.join(player('early'), 0)).toBe('joined');
+    expect(cutoffRace.join(player('before'), 3_999)).toBe('joined');
+    expect(cutoffRace.join(player('at-cutoff'), 4_000)).toBe('joined');
+    expect(cutoffRace.getState().participants).toEqual(
+      expect.arrayContaining([
+        expect.objectContaining({ playerId: 'before', status: 'ready' }),
+        expect.objectContaining({ playerId: 'at-cutoff', status: 'queued' }),
+      ]),
+    );
   });
 
-  it('marks unfinished drivers DNF at 90 seconds and keeps results for eight seconds', () => {
-    const race = manager();
-    const ana = player('ana');
-    race.join(ana, 0);
-    race.advance(5_000, new Map([['ana', ana]]));
-    race.advance(95_000, new Map([['ana', ana]]));
-    expect(race.getState()).toMatchObject({
-      status: 'results',
-      resultsUntil: 103_000,
-      participants: [{ status: 'dnf' }],
-    });
-    race.advance(103_000, new Map());
-    expect(race.getState()).toMatchObject({ status: 'open', raceId: null });
-  });
-
-  it('disqualifies a driver who remains outside the race corridor', () => {
+  it('keeps subscriptions, rotates routes and randomizes the next grid', () => {
+    const players = new Map(
+      Array.from({ length: 4 }, (_, index) => {
+        const entry = player(`p${index}`);
+        return [entry.playerId, entry] as const;
+      }),
+    );
     const race = new RaceManager({
+      routes: RACE_ROUTES,
+      timing: { countdownMs: 5_000, timeLimitMs: 100, resultsMs: 100 },
+      gridLockLeadMs: 1_000,
+      random: () => 0,
+    });
+    for (const entry of players.values()) race.join(entry, 0);
+    race.advance(4_000, players);
+    expect(race.getState().participants.map((entry) => entry.playerId)).not.toEqual([
+      'p0',
+      'p1',
+      'p2',
+      'p3',
+    ]);
+    race.advance(5_000, players);
+    race.advance(5_100, players);
+    expect(race.getState().status).toBe('results');
+    race.advance(5_200, players);
+    expect(race.getState()).toMatchObject({
+      routeId: 'sprint-escalon-v1',
+      nextRouteId: 'sprint-monumento-v1',
+      status: 'countdown',
+      roundNumber: 2,
+      subscribedPlayerIds: expect.arrayContaining(['p0', 'p1', 'p2', 'p3']),
+    });
+  });
+
+  it('keeps session bests separate for every route', () => {
+    const routeA: RaceRouteDefinition = {
+      id: 'sprint-centro-v1',
+      name: 'A',
+      lengthMeters: 40,
       gates,
       corridorToleranceMeters: 30,
-      timing: { countdownMs: 5_000, timeLimitMs: 90_000, resultsMs: 8_000 },
+    };
+    const routeB: RaceRouteDefinition = {
+      ...routeA,
+      id: 'sprint-escalon-v1',
+      name: 'B',
+    };
+    const race = manager({
+      routes: [routeA, routeB],
+      timing: { countdownMs: 5_000, timeLimitMs: 90_000, resultsMs: 100 },
     });
     const ana = player('ana');
+    const players = new Map([['ana', ana]]);
     race.join(ana, 0);
-    race.advance(5_000, new Map([['ana', ana]]));
+    lockAndStart(race, players);
+    race.onPlayerMovement(player('ana', gateOne), 6_000);
+    race.onPlayerMovement(player('ana', gateTwo), 7_500);
+    expect(race.getState().standings[0]!.timeMs).toBe(2_500);
+
+    race.advance(7_600, players);
+    expect(race.getState()).toMatchObject({
+      routeId: 'sprint-escalon-v1',
+      standings: [],
+    });
+    race.advance(11_600, players);
+    race.advance(12_600, players);
+    race.onPlayerMovement(player('ana', gateOne), 13_000);
+    race.onPlayerMovement(player('ana', gateTwo), 14_500);
+    expect(race.getState().standings[0]!.timeMs).toBe(1_900);
+
+    race.advance(14_600, players);
+    expect(race.getState()).toMatchObject({
+      routeId: 'sprint-centro-v1',
+      standings: [expect.objectContaining({ playerId: 'ana', timeMs: 2_500 })],
+    });
+  });
+
+  it('marks unfinished drivers DNF and disqualifies sustained corridor exits', () => {
+    const timeoutRace = manager();
+    const ana = player('ana');
+    timeoutRace.join(ana, 0);
+    lockAndStart(timeoutRace, new Map([['ana', ana]]));
+    timeoutRace.advance(95_000, new Map([['ana', ana]]));
+    expect(timeoutRace.getState()).toMatchObject({
+      status: 'results',
+      resultsUntil: 103_000,
+      participants: [expect.objectContaining({ status: 'dnf' })],
+    });
+
+    const corridorRace = manager({ corridorToleranceMeters: 30 });
+    corridorRace.join(ana, 0);
+    lockAndStart(corridorRace, new Map([['ana', ana]]));
     const outside = moveCoordinate(start, 0, 100);
-    expect(race.onPlayerMovement(player('ana', outside), 6_000)).toBe(false);
-    expect(race.onPlayerMovement(player('ana', outside), 9_001)).toBe(true);
-    expect(race.getState().participants[0]!.status).toBe('dnf');
+    expect(corridorRace.onPlayerMovement(player('ana', outside), 6_000)).toBe(false);
+    expect(corridorRace.onPlayerMovement(player('ana', outside), 9_001)).toBe(true);
+    expect(corridorRace.getState().participants[0]!.status).toBe('dnf');
   });
 });

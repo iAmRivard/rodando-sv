@@ -1,12 +1,12 @@
 # Rodando SV
 
-MVP web 2D de conducción multijugador sobre un mapa autónomo de El Salvador. Cada jugador aparece
-en una calle de San Salvador, puede recorrer libremente el país, ver a las demás personas conectadas
-y competir en el sprint corto `sprint-centro-v1`.
+Juego web 2D de conducción multijugador sobre un mapa autónomo de El Salvador. La versión 1.1 reúne
+a los jugadores en salas efímeras, permite compartir invitaciones y rota carreras relámpago entre
+Centro, Escalón y Monumento sin abandonar el mismo mundo.
 
 El proyecto es una aplicación nueva y ligera inspirada en
 [`iAmRivard/mvp-elsalvador-game`](https://github.com/iAmRivard/mvp-elsalvador-game). Reutiliza su
-cartografía PMTiles, estilo, glyphs Noto Sans, audio sintetizado y una geometría vial extraída. No
+cartografía PMTiles, estilo, glyphs Noto Sans, audio sintetizado y geometrías viales extraídas. No
 incluye Three.js, historia, misiones, combustible, daños, navegación A*, música, PWA ni el grafo vial
 completo en ejecución.
 
@@ -15,8 +15,12 @@ completo en ejecución.
 - Mapa MapLibre plano y navegable de todo El Salvador, servido desde el mismo origen.
 - Movimiento arcade a 26 m/s como máximo, igual para todas las carrocerías y colores.
 - Presencia Socket.IO con snapshots a 10 Hz, interpolación visual y reanudación corta por token.
+- Salas efímeras de hasta 12 personas con asignación automática y enlace de invitación por código.
 - Tres carrocerías cosméticas, seis colores y apodo local de 2 a 18 caracteres.
-- Sprint de 1,010 m con seis puertas, cuenta regresiva compartida y hasta ocho participantes.
+- Carreras automáticas de seis puertas por Centro (1,010 m), Escalón (999.61 m) y Monumento
+  (1,092.63 m), con rotación por ronda y parrilla aleatoria compartida.
+- Bocina y cuatro mensajes rápidos de proximidad, sin chat libre ni historial.
+- Fantasma local del mejor recorrido, sonido por checkpoint, derrape visual y cámara con anticipación.
 - Controles WASD/flechas en escritorio; joystick, freno y centrado en móvil.
 - Backend efímero de una sola réplica, sin cuentas, chat, base de datos, Redis ni volúmenes.
 - Imagen web Nginx y proceso realtime Node listos para Docker Compose y Dokploy.
@@ -48,6 +52,7 @@ Las variables admitidas están documentadas en `.env.example`:
 | `PUBLIC_ORIGIN` | `http://localhost:5173` | Origen permitido para navegador y Socket.IO. En producción debe ser el origen HTTPS exacto. |
 | `WORLD_ID` | `san-salvador` | Identificador del único mundo en memoria. |
 | `MAX_PLAYERS` | `32` | Límite simultáneo de conexiones. |
+| `ROOM_CAPACITY` | `12` | Capacidad de cada sala efímera. No aumenta el límite global. |
 | `SNAPSHOT_HZ` | `10` | Frecuencia de snapshots del mundo. |
 | `RESUME_TTL_MS` | `20000` | Ventana para recuperar identidad y posición tras desconexión. |
 | `LOG_LEVEL` | `info` | Nivel de registro del backend. |
@@ -57,6 +62,16 @@ Las variables admitidas están documentadas en `.env.example`:
 No se necesita ninguna clave de OpenAI o ElevenLabs. `api-keys.txt` está excluido de Git y del
 contexto Docker; no debe copiarse, importarse ni convertirse en variable de Vite.
 
+## Observabilidad y privacidad
+
+El backend emite cada minuto un agregado JSON de salas, ocupación, memoria, retraso máximo del tick,
+entradas, reanudaciones, desconexiones, señales sociales y carreras. El cliente solo puede reportar
+tres métricas cerradas (`map-ready`, `first-drive`, `invite-shared`) con dispositivo y bucket de
+tiempo; no existe un evento arbitrario. Estos agregados no incluyen apodos, coordenadas, códigos de
+sala, tokens ni un identificador persistente de analítica. Los logs salen por stdout para que
+Dokploy aplique la retención operativa elegida por quien administra el servidor. Nginx no genera
+logs de acceso, evitando registrar IP, User-Agent, códigos de sala o identificadores de transporte.
+
 ## Verificación rápida
 
 ```powershell
@@ -64,8 +79,18 @@ npm run check:fast
 ```
 
 Ese comando ejecuta typecheck, unitarias, integración, validación del PMTiles y build de cliente y
-servidor. La validación de PMTiles falla si el archivo sigue siendo un puntero Git LFS, es demasiado
-pequeño o no tiene la cabecera binaria correcta.
+servidor. El build también compara `RACE_ROUTES` con los tres GeoJSON, comprueba longitudes, puertas,
+límites y procedencia por aristas, y verifica los WAV deterministas de bocina y checkpoint. La
+validación de PMTiles falla si el archivo sigue siendo un puntero Git LFS, es demasiado pequeño o no
+tiene la cabecera binaria correcta.
+
+Los dos WAV nuevos pueden reproducirse de forma determinista, sin red ni dependencias adicionales:
+
+```powershell
+npm run generate:audio
+npm run build:server
+npm run check:assets
+```
 
 Las pruebas de release son deliberadamente cortas:
 
@@ -97,12 +122,26 @@ El smoke comprueba:
 - `GET /healthz` del contenedor web;
 - `GET /api/healthz` a través del proxy hacia realtime;
 - respuesta `206` y cabecera `Content-Range` para PMTiles;
-- conexión Socket.IO forzada por WebSocket;
+- los tres recorridos GeoJSON y los WAV nuevos servidos con caché inmutable;
+- conexión Socket.IO forzada por WebSocket, dos jugadores invitados, un mensaje rápido y salida de carrera;
 - ausencia de patrones de claves, nombres de variables sensibles y claves privadas en los bundles.
 - rechazo explícito de `api-keys.txt` y presencia de la CSP de mismo origen.
 
 El archivo base solo expone `web:80` y `realtime:3000` dentro de la red privada de Compose. El
 override local publica `web` en el puerto 8080 del host para el smoke; no se usa en Dokploy.
+
+El load smoke opcional abre 32 WebSockets, deja que el servidor los distribuya en salas de 12,
+envía movimiento a 10 Hz y comprueba que ningún snapshot cruza salas:
+
+```powershell
+$env:LOAD_URL = "http://localhost:8080"
+npm run test:load
+```
+
+La duración y cantidad se ajustan con `LOAD_DURATION_MS` (1–30 segundos) y `LOAD_CLIENTS` (1–32).
+Por seguridad, un host que no sea local requiere además `LOAD_ALLOW_REMOTE=1`.
+El override local reduce `RESUME_TTL_MS` a un segundo y el load smoke espera a que se liberen las
+reservas del smoke anterior; se puede restaurar la ventana normal con `LOCAL_RESUME_TTL_MS=20000`.
 
 ## Despliegue en Dokploy
 
@@ -114,12 +153,14 @@ las cabeceras descritas por la guía de
 1. Crea un proyecto de tipo Docker Compose apuntando a este repositorio y a
    `docker-compose.yml`.
 2. Configura `PUBLIC_ORIGIN` con el origen HTTPS definitivo, sin una ruta final. Conserva
-   `WORLD_ID=san-salvador`, `MAX_PLAYERS=32`, `SNAPSHOT_HZ=10`, `RESUME_TTL_MS=20000` y
-   `LOG_LEVEL=info` mientras el MVP use una sola réplica.
+   `WORLD_ID=san-salvador`, `MAX_PLAYERS=32`, `ROOM_CAPACITY=12`, `SNAPSHOT_HZ=10`,
+   `RESUME_TTL_MS=20000` y `LOG_LEVEL=info` mientras el juego use una sola réplica.
 3. En Domains, asocia el dominio únicamente al servicio `web`, puerto de contenedor `80`, y activa
    HTTPS. No asocies un dominio ni un puerto público al servicio `realtime`.
 4. Despliega. Nginx conserva `Upgrade`, `Connection` y `X-Forwarded-Proto`, por lo que Socket.IO usa
-   WSS a través del mismo dominio sin una ruta o certificado adicional.
+   WSS a través del mismo dominio sin una ruta o certificado adicional. El nombre privado
+   `realtime` se resuelve por el DNS de Docker al recibir cada solicitud, de modo que Nginx puede
+   iniciar mientras Dokploy termina de registrar el segundo contenedor.
 5. Comprueba `/healthz` y `/api/healthz` desde el dominio. Luego ejecuta el smoke seguro desde una
    terminal con la variable `DEPLOY_URL` apuntando al origen HTTPS:
 
@@ -128,16 +169,19 @@ node tests/docker/wss.mjs
 ```
 
 El valor de `DEPLOY_URL` puede establecerse como variable de proceso o entorno del job de release.
-El test rechaza HTTP para garantizar que realmente valida WSS.
+El test rechaza HTTP para garantizar que realmente valida WSS. Su modo normal no entra al mundo ni
+genera presencia; para un canary explícito que también ingrese a una sala, compruebe la ruta activa y
+envíe un mensaje rápido, define `SMOKE_FEATURES=1`.
 
 Nginx sirve el PMTiles y los assets con caché inmutable, mantiene `index.html` sin caché, admite una
 sola petición Range por respuesta y aplica una CSP de mismo origen. La política también declara el
 host actual para WS/WSS, bloquea geolocalización, cámara y micrófono y evita que la aplicación sea
 embebida en un frame.
 
-Dokploy debe ejecutar una sola réplica de `realtime`: el mundo, los tokens de reanudación y el
-ranking son memoria local del proceso. Escalar horizontalmente requiere primero un adaptador
-Socket.IO compartido y almacenamiento distribuido, ambos fuera de este MVP.
+Dokploy debe ejecutar una sola réplica de `realtime`: salas, códigos de invitación, carreras y tokens
+de reanudación viven únicamente en memoria. Una sala se elimina cuando queda sin jugadores ni
+reservas de reanudación; cualquier reinicio o despliegue invalida todos los códigos. Escalar
+horizontalmente requiere primero un adaptador Socket.IO compartido y almacenamiento distribuido.
 
 El Compose de producción usa `expose`, no `ports`, como recomienda la documentación de Domains de
 Dokploy. Al asociar el dominio, Dokploy añade su red de Traefik al servicio `web`; la red privada
@@ -152,15 +196,17 @@ menos de tres segundos después de `Jugar` con perfil Fast 4G.
 La última validación se hace con dos teléfonos reales:
 
 1. Abrir el dominio HTTPS en ambos, elegir perfiles diferentes y entrar.
-2. Confirmar que los dos coches y apodos aparecen y siguen el movimiento sin saltos grandes.
+2. Compartir el enlace de sala y confirmar que ambos reciben el mismo código, coches y apodos.
 3. Apagar la red de un teléfono durante menos de 20 segundos, reactivarla y confirmar la reanudación.
-4. Unirse al sprint desde ambos, verificar la misma cuenta regresiva, el orden de puertas y el resultado.
-5. Girar pantalla, usar joystick, freno y centrado sin que los controles salgan del área segura.
-6. Confirmar que la atribución OSM sigue visible y que no hay solicitudes a OpenAI, ElevenLabs ni
+4. Suscribirse desde ambos y verificar rondas automáticas, la misma cuenta regresiva, rotación de
+   ruta, checkpoints, fantasma local y resultados.
+5. Probar bocina y mensajes rápidos cerca y lejos; confirmar que no aparecen fuera de la sala.
+6. Girar pantalla, usar joystick, freno y centrado sin que los controles salgan del área segura.
+7. Confirmar que la atribución OSM sigue visible y que no hay solicitudes a OpenAI, ElevenLabs ni
    servicios cartográficos externos.
 
 ## Licencia
 
-El código se distribuye bajo MIT. Los datos cartográficos y el recorrido derivado conservan ODbL;
+El código se distribuye bajo MIT. Los datos cartográficos y los recorridos derivados conservan ODbL;
 Noto Sans conserva SIL Open Font License 1.1. Consulta [`LICENSE`](./LICENSE) y
 [`NOTICE.md`](./NOTICE.md).

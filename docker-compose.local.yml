@@ -1,4 +1,8 @@
 services:
+  realtime:
+    environment:
+      RESUME_TTL_MS: ${LOCAL_RESUME_TTL_MS:-1000}
+
   web:
     ports:
       - "${WEB_PORT:-8080}:80"

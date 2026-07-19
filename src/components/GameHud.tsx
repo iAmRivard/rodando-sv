@@ -1,4 +1,10 @@
-import { ArrowCounterClockwise, Crosshair, UsersThree } from '@phosphor-icons/react';
+import {
+  ArrowCounterClockwise,
+  Crosshair,
+  ShareNetwork,
+  SpeakerHigh,
+  UsersThree,
+} from '@phosphor-icons/react';
 import { useEffect, useRef, type MutableRefObject } from 'react';
 import type { VehicleState } from '../game/movement';
 
@@ -34,8 +40,14 @@ function SpeedReadout({ stateRef }: { stateRef: MutableRefObject<VehicleState> }
 interface GameHudProps {
   stateRef: MutableRefObject<VehicleState>;
   onlineCount: number;
+  roomCapacity: number;
+  roomCode: string;
+  routeName: string;
   bestTime: number | null;
   connected: boolean;
+  shareNotice: string;
+  onInvite: () => void;
+  onHorn: () => void;
   onRecenter: () => void;
   onLeave: () => void;
 }
@@ -43,8 +55,14 @@ interface GameHudProps {
 export function GameHud({
   stateRef,
   onlineCount,
+  roomCapacity,
+  roomCode,
+  routeName,
   bestTime,
   connected,
+  shareNotice,
+  onInvite,
+  onHorn,
   onRecenter,
   onLeave,
 }: GameHudProps) {
@@ -62,11 +80,26 @@ export function GameHud({
         <div className="presence-count" data-testid="player-count" aria-live="polite">
           <span className={`semantic-status${connected ? ' is-online' : ''}`} aria-hidden="true" />
           <UsersThree size={18} weight="bold" aria-hidden="true" />
-          <span>{onlineCount}</span>
+          <span>{onlineCount}/{roomCapacity}</span>
         </div>
-        <div className="personal-best">
-          <small>Mejor sprint</small>
+        {roomCode && (
+          <div className="room-badge desktop-only" data-testid="room-code">
+            <small>Sala</small>
+            <strong>{roomCode}</strong>
+          </div>
+        )}
+        <div className="personal-best" title={routeName}>
+          <small>Tu mejor</small>
           <strong>{formatBest(bestTime)}</strong>
+        </div>
+        <button className="hud-icon-button desktop-only" type="button" onClick={onHorn} aria-label="Tocar bocina">
+          <SpeakerHigh size={20} weight="fill" aria-hidden="true" />
+        </button>
+        <div className="hud-action-wrap">
+          <button className="hud-icon-button" type="button" onClick={onInvite} aria-label="Invitar a la sala">
+            <ShareNetwork size={20} weight="bold" aria-hidden="true" />
+          </button>
+          {shareNotice && <span className="share-feedback" role="status">{shareNotice}</span>}
         </div>
         <button className="hud-icon-button desktop-only" type="button" onClick={onRecenter} aria-label="Centrar cámara">
           <Crosshair size={20} weight="bold" aria-hidden="true" />
@@ -79,6 +112,8 @@ export function GameHud({
       <div className="desktop-drive-hint" aria-hidden="true">
         <span><kbd>WASD</kbd> manejar</span>
         <span><kbd>Espacio</kbd> frenar</span>
+        <span><kbd>H</kbd> bocina</span>
+        <span><kbd>1 a 4</kbd> señales</span>
       </div>
     </div>
   );

@@ -162,12 +162,27 @@ a:focus-visible,
   letter-spacing: -0.055em;
 }
 
-.join-copy > p:last-child {
+.join-description {
   max-width: 500px;
   margin: 24px 0 0;
   color: var(--muted);
   font-size: clamp(16px, 1.5vw, 19px);
   line-height: 1.55;
+}
+
+.join-room {
+  width: fit-content;
+  padding: 8px 11px;
+  margin: 16px 0 0;
+  border-left: 3px solid var(--accent);
+  background: rgb(17 191 210 / 8%);
+  color: var(--muted);
+  font-size: 12px;
+}
+
+.join-room strong {
+  color: var(--ink);
+  letter-spacing: 0.09em;
 }
 
 .garage-stage {
@@ -431,6 +446,15 @@ a:focus-visible,
   transform: scale(0.98);
 }
 
+.invite-fallback button {
+  border: 0;
+  border-radius: 9px;
+  background: var(--accent);
+  color: #06292d;
+  font-weight: 700;
+  cursor: pointer;
+}
+
 button:disabled {
   cursor: not-allowed;
   opacity: 0.56;
@@ -685,6 +709,70 @@ button:disabled {
   will-change: transform;
 }
 
+.car-visual__skid {
+  position: absolute;
+  bottom: -17px;
+  left: 50%;
+  z-index: -1;
+  width: 26px;
+  height: 20px;
+  opacity: 0;
+  transform: translateX(-50%);
+  background: linear-gradient(
+    90deg,
+    transparent 2px,
+    rgb(8 13 12 / 62%) 2px 5px,
+    transparent 5px 20px,
+    rgb(8 13 12 / 62%) 20px 23px,
+    transparent 23px
+  );
+  transition: opacity 100ms linear;
+}
+
+.player-marker__car.is-skidding .car-visual__skid {
+  opacity: 1;
+}
+
+.player-marker__bubble {
+  position: absolute;
+  bottom: calc(100% + 26px);
+  left: 50%;
+  width: max-content;
+  max-width: 132px;
+  padding: 6px 8px;
+  transform: translateX(-50%);
+  border: 1px solid rgb(17 191 210 / 42%);
+  border-radius: 9px;
+  background: #152825;
+  color: var(--ink);
+  box-shadow: 0 9px 24px rgb(3 12 11 / 38%);
+  font-size: 10px;
+  font-weight: 700;
+  line-height: 1.2;
+  text-align: center;
+  animation: social-bubble-in 180ms var(--ease) both;
+}
+
+.player-marker__bubble[hidden] {
+  display: none;
+}
+
+.player-marker--ghost {
+  opacity: 0.42;
+  filter: saturate(0.72);
+}
+
+.player-marker--ghost .player-marker__label {
+  border-style: dashed;
+  border-color: rgb(17 191 210 / 48%);
+  color: #9be7ed;
+}
+
+@keyframes social-bubble-in {
+  from { opacity: 0; transform: translate(-50%, 5px) scale(0.96); }
+  to { opacity: 1; transform: translate(-50%, 0) scale(1); }
+}
+
 .game-hud {
   position: absolute;
   inset: 0;
@@ -707,6 +795,7 @@ button:disabled {
 .game-brand,
 .speed-readout,
 .presence-count,
+.room-badge,
 .personal-best,
 .hud-icon-button,
 .desktop-drive-hint,
@@ -755,6 +844,7 @@ button:disabled {
 }
 
 .presence-count,
+.room-badge,
 .personal-best {
   display: flex;
   min-height: 48px;
@@ -767,6 +857,25 @@ button:disabled {
   padding: 0 13px;
   font-variant-numeric: tabular-nums;
   font-weight: 700;
+}
+
+.room-badge {
+  display: grid;
+  min-width: 92px;
+  align-content: center;
+  padding: 5px 11px;
+  border-radius: var(--radius);
+}
+
+.room-badge small {
+  color: var(--quiet);
+  font-size: 9px;
+}
+
+.room-badge strong {
+  color: var(--ink);
+  font-size: 11px;
+  letter-spacing: 0.08em;
 }
 
 .semantic-status {
@@ -817,6 +926,27 @@ button:disabled {
 
 .hud-icon-button:active {
   transform: scale(0.96);
+}
+
+.hud-action-wrap {
+  position: relative;
+  pointer-events: auto;
+}
+
+.share-feedback {
+  position: absolute;
+  top: calc(100% + 8px);
+  right: 0;
+  width: max-content;
+  max-width: 180px;
+  padding: 6px 8px;
+  border: 1px solid var(--line);
+  border-radius: 9px;
+  background: #162522;
+  color: var(--muted);
+  box-shadow: 0 8px 24px rgb(3 12 11 / 32%);
+  font-size: 10px;
+  pointer-events: none;
 }
 
 .desktop-drive-hint {
@@ -940,6 +1070,38 @@ button:disabled {
   font-variant-numeric: tabular-nums;
 }
 
+.race-next {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 9px;
+  margin: 9px 0 0;
+  padding-top: 9px;
+  border-top: 1px solid var(--line);
+  color: var(--quiet);
+  font-size: 10px;
+}
+
+.race-next strong {
+  color: var(--muted);
+  font-variant-numeric: tabular-nums;
+  text-align: right;
+}
+
+.race-series-leave {
+  width: 100%;
+  padding: 8px 0 1px;
+  border: 0;
+  background: transparent;
+  color: var(--quiet);
+  font-size: 10px;
+  cursor: pointer;
+}
+
+.race-series-leave:hover {
+  color: var(--muted);
+}
+
 .offscreen-layer {
   position: absolute;
   inset: 0;
@@ -1054,6 +1216,112 @@ button:disabled {
   margin-top: 8px;
 }
 
+.blocking-state__actions {
+  display: flex;
+  width: 100%;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+
+.blocking-state__actions button {
+  flex: 1 1 auto;
+}
+
+.blocking-state__actions .text-button {
+  border-color: transparent;
+  background: transparent;
+  color: var(--muted);
+}
+
+.checkpoint-feedback {
+  position: absolute;
+  top: 31%;
+  left: 50%;
+  z-index: 46;
+  display: grid;
+  justify-items: center;
+  transform: translate(-50%, -50%);
+  color: var(--accent);
+  filter: drop-shadow(0 8px 22px rgb(2 12 11 / 48%));
+  pointer-events: none;
+  animation: checkpoint-in 720ms var(--ease) both;
+}
+
+.checkpoint-feedback strong {
+  font-size: clamp(29px, 5vw, 52px);
+  line-height: 1;
+  letter-spacing: -0.035em;
+}
+
+.checkpoint-feedback span {
+  margin-top: 7px;
+  color: var(--ink);
+  font-size: 11px;
+  font-weight: 700;
+}
+
+@keyframes checkpoint-in {
+  0% { opacity: 0; transform: translate(-50%, -40%) scale(0.92); }
+  24%, 72% { opacity: 1; transform: translate(-50%, -50%) scale(1); }
+  100% { opacity: 0; transform: translate(-50%, -58%) scale(1.02); }
+}
+
+.room-notice {
+  position: absolute;
+  top: max(76px, calc(env(safe-area-inset-top) + 62px));
+  left: 50%;
+  z-index: 58;
+  max-width: min(390px, calc(100% - 32px));
+  padding: 9px 12px;
+  transform: translateX(-50%);
+  border: 1px solid rgb(17 191 210 / 32%);
+  border-radius: 11px;
+  background: #162522;
+  color: var(--muted);
+  box-shadow: 0 10px 30px rgb(3 12 11 / 32%);
+  font-size: 11px;
+  text-align: center;
+}
+
+.invite-fallback {
+  position: absolute;
+  right: max(16px, env(safe-area-inset-right));
+  bottom: max(56px, calc(env(safe-area-inset-bottom) + 42px));
+  z-index: 64;
+  display: grid;
+  width: min(430px, calc(100% - 32px));
+  grid-template-columns: 1fr auto;
+  gap: 8px;
+  padding: 13px;
+  border: 1px solid var(--line-strong);
+  border-radius: var(--radius);
+  background: #172522;
+  box-shadow: 0 18px 54px rgb(3 11 10 / 48%);
+}
+
+.invite-fallback label {
+  grid-column: 1 / -1;
+  color: var(--muted);
+  font-size: 11px;
+  font-weight: 700;
+}
+
+.invite-fallback input {
+  min-width: 0;
+  min-height: 40px;
+  padding: 0 10px;
+  border: 1px solid var(--line);
+  border-radius: 9px;
+  background: #101a18;
+  color: var(--ink);
+  font-size: 11px;
+}
+
+.invite-fallback button {
+  min-height: 40px;
+  padding: 0 13px;
+}
+
 .osm-attribution {
   position: absolute;
   right: max(12px, env(safe-area-inset-right));
@@ -1116,7 +1384,7 @@ button:disabled {
     font-size: clamp(38px, 12vw, 56px);
   }
 
-  .join-copy > p:last-child {
+  .join-description {
     margin-top: 18px;
     font-size: 16px;
   }
@@ -1279,6 +1547,73 @@ button:disabled {
     pointer-events: auto;
   }
 
+  .mobile-social-actions {
+    position: relative;
+    display: flex;
+    gap: 8px;
+  }
+
+  .control-button--social {
+    width: 44px;
+    height: 44px;
+    color: var(--muted);
+  }
+
+  .control-button--social.is-active {
+    border-color: rgb(17 191 210 / 48%);
+    color: var(--accent);
+  }
+
+  .quick-message-menu {
+    position: absolute;
+    right: 0;
+    bottom: calc(100% + 10px);
+    width: 210px;
+    padding: 10px;
+    border: 1px solid var(--line-strong);
+    border-radius: var(--radius);
+    background: #172522;
+    box-shadow: 0 16px 44px rgb(3 11 10 / 46%);
+  }
+
+  .quick-message-menu__title {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    margin-bottom: 8px;
+    color: var(--quiet);
+    font-size: 10px;
+    font-weight: 700;
+  }
+
+  .quick-message-menu__title button {
+    display: grid;
+    width: 30px;
+    height: 30px;
+    place-items: center;
+    padding: 0;
+    border: 0;
+    background: transparent;
+    color: var(--muted);
+  }
+
+  .quick-message-menu__grid {
+    display: grid;
+    grid-template-columns: 1fr 1fr;
+    gap: 6px;
+  }
+
+  .quick-message-menu__grid button {
+    min-height: 42px;
+    padding: 5px 7px;
+    border: 1px solid var(--line);
+    border-radius: 9px;
+    background: #1b2d29;
+    color: var(--ink);
+    font-size: 10px;
+    font-weight: 700;
+  }
+
   .control-button {
     display: grid;
     place-items: center;
@@ -1335,6 +1670,11 @@ button:disabled {
     bottom: max(174px, calc(env(safe-area-inset-bottom) + 164px));
   }
 
+  .invite-fallback {
+    right: max(10px, env(safe-area-inset-right));
+    bottom: max(178px, calc(env(safe-area-inset-bottom) + 168px));
+  }
+
   .osm-attribution {
     right: 50%;
     bottom: max(5px, env(safe-area-inset-bottom));
@@ -1372,17 +1712,54 @@ button:disabled {
   }
 }
 
+@media (pointer: coarse) and (orientation: landscape) and (max-height: 520px) {
+  .race-panel {
+    top: max(60px, calc(env(safe-area-inset-top) + 54px));
+    width: 230px;
+    max-height: 36dvh;
+    overflow-y: auto;
+    scrollbar-width: thin;
+  }
+
+  .joystick {
+    bottom: max(18px, calc(env(safe-area-inset-bottom) + 10px));
+    width: 116px;
+    height: 116px;
+  }
+
+  .mobile-controls__actions {
+    bottom: max(20px, calc(env(safe-area-inset-bottom) + 12px));
+    gap: 10px;
+  }
+
+  .control-button--brake {
+    width: 72px;
+    height: 72px;
+  }
+
+  .quick-message-menu {
+    width: 198px;
+  }
+
+  .room-notice {
+    top: max(60px, calc(env(safe-area-inset-top) + 54px));
+  }
+}
+
 @media (prefers-reduced-transparency: reduce) {
   .game-brand,
   .speed-readout,
   .presence-count,
+  .room-badge,
   .personal-best,
   .hud-icon-button,
   .desktop-drive-hint,
   .race-panel,
   .control-button,
   .offscreen-player,
-  .joystick {
+  .joystick,
+  .quick-message-menu,
+  .invite-fallback {
     background: #162320;
     backdrop-filter: none;
     -webkit-backdrop-filter: none;
@@ -1397,5 +1774,14 @@ button:disabled {
     animation-duration: 0.001ms !important;
     animation-iteration-count: 1 !important;
     transition-duration: 0.001ms !important;
+  }
+
+  .car-visual__skid {
+    display: none;
+  }
+
+  .checkpoint-feedback,
+  .player-marker__bubble {
+    animation: none !important;
   }
 }

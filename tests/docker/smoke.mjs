@@ -3,6 +3,12 @@ import { io } from 'socket.io-client';
 
 const baseUrl = new URL(process.env.BASE_URL ?? 'http://127.0.0.1');
 const timeoutMs = Number(process.env.SMOKE_TIMEOUT_MS ?? 10_000);
+const expectedRoomCapacity = Number(process.env.EXPECTED_ROOM_CAPACITY ?? 12);
+const routeAssets = [
+  ['sprint-centro-v1', 1_010],
+  ['sprint-escalon-v1', 999.61],
+  ['sprint-monumento-v1', 1_092.63],
+];
 
 async function fetchWithTimeout(path, init = {}) {
   const response = await fetch(new URL(path, baseUrl), {
@@ -28,6 +34,35 @@ async function checkPmtilesRange() {
   assert.match(response.headers.get('cache-control') ?? '', /immutable/);
   const bytes = Buffer.from(await response.arrayBuffer());
   assert.equal(bytes.subarray(0, 7).toString('ascii'), 'PMTiles');
+}
+
+async function checkV11Assets() {
+  for (const [routeId, expectedLength] of routeAssets) {
+    const response = await fetchWithTimeout(`/data/${routeId}.geojson`);
+    assert.equal(response.status, 200, `${routeId} must be available`);
+    assert.match(response.headers.get('cache-control') ?? '', /immutable/);
+    const document = await response.json();
+    assert.equal(document.type, 'FeatureCollection');
+    assert.equal(document.name, routeId);
+    assert.equal(document.features?.length, 1);
+    const feature = document.features[0];
+    assert.equal(feature?.properties?.id, routeId);
+    assert.equal(feature?.properties?.lengthMeters, expectedLength);
+    assert.equal(feature?.geometry?.type, 'LineString');
+    assert.ok(feature?.geometry?.coordinates?.length >= 2);
+  }
+
+  for (const name of ['horn.wav', 'checkpoint.wav']) {
+    const response = await fetchWithTimeout(`/audio/${name}`);
+    assert.equal(response.status, 200, `${name} must be available`);
+    assert.match(response.headers.get('cache-control') ?? '', /immutable/);
+    const bytes = Buffer.from(await response.arrayBuffer());
+    assert.equal(bytes.subarray(0, 4).toString('ascii'), 'RIFF');
+    assert.equal(bytes.subarray(8, 12).toString('ascii'), 'WAVE');
+    assert.equal(bytes.readUInt16LE(20), 1, `${name} must be PCM`);
+    assert.equal(bytes.readUInt16LE(22), 1, `${name} must be mono`);
+    assert.equal(bytes.readUInt32LE(24), 22_050, `${name} must use 22050 Hz`);
+  }
 }
 
 async function checkBundle() {
@@ -69,27 +104,107 @@ async function checkSocket() {
     reconnection: false,
     timeout: timeoutMs,
   });
+  const guest = io(baseUrl.origin, {
+    path: '/socket.io',
+    transports: ['websocket'],
+    reconnection: false,
+    timeout: timeoutMs,
+  });
 
   try {
-    await new Promise((resolve, reject) => {
+    await Promise.all([socket, guest].map((client) => new Promise((resolve, reject) => {
       const timer = setTimeout(() => reject(new Error('Socket.IO connection timed out')), timeoutMs);
-      socket.once('connect', () => {
+      client.once('connect', () => {
         clearTimeout(timer);
         resolve();
       });
-      socket.once('connect_error', (error) => {
+      client.once('connect_error', (error) => {
         clearTimeout(timer);
         reject(error);
       });
-    });
+    })));
     assert.equal(socket.io.engine.transport.name, 'websocket');
+    assert.equal(guest.io.engine.transport.name, 'websocket');
+
+    const joinedPromise = new Promise((resolve, reject) => {
+      const timer = setTimeout(() => reject(new Error('world:joined timed out')), timeoutMs);
+      socket.once('world:joined', (payload) => {
+        clearTimeout(timer);
+        resolve(payload);
+      });
+      socket.once('system:error', (error) => {
+        clearTimeout(timer);
+        reject(new Error(`world:join failed: ${error.code}`));
+      });
+    });
+    socket.emit('world:join', {
+      nickname: `Smoke-${Date.now().toString(36).slice(-6)}`,
+      body: 'torogoz',
+      color: 'cielo',
+    });
+    const joined = await joinedPromise;
+    assert.match(joined.roomCode, /^[23456789ABCDEFGHJKLMNPQRSTUVWXYZ]{8}$/);
+    assert.equal(joined.roomCapacity, expectedRoomCapacity);
+    assert.ok(routeAssets.some(([routeId]) => routeId === joined.race.routeId));
+    assert.equal(joined.race.modeId, 'ruta-relampago-v1');
+
+    const guestJoinedPromise = new Promise((resolve, reject) => {
+      const timer = setTimeout(() => reject(new Error('invited world:joined timed out')), timeoutMs);
+      guest.once('world:joined', (payload) => {
+        clearTimeout(timer);
+        resolve(payload);
+      });
+      guest.once('system:error', (error) => {
+        clearTimeout(timer);
+        reject(new Error(`invited world:join failed: ${error.code}`));
+      });
+    });
+    guest.emit('world:join', {
+      nickname: `Guest-${Date.now().toString(36).slice(-6)}`,
+      body: 'volcan-gt',
+      color: 'magma',
+      roomCode: joined.roomCode,
+    });
+    const guestJoined = await guestJoinedPromise;
+    assert.equal(guestJoined.roomCode, joined.roomCode);
+
+    const socialPromise = new Promise((resolve, reject) => {
+      const timer = setTimeout(() => reject(new Error('social:signal timed out')), timeoutMs);
+      guest.once('social:signal', (payload) => {
+        clearTimeout(timer);
+        resolve(payload);
+      });
+    });
+    socket.emit('social:action', { kind: 'quick-message', messageId: 'hello' });
+    const signal = await socialPromise;
+    assert.equal(signal.playerId, joined.selfId);
+    assert.deepEqual(signal.action, { kind: 'quick-message', messageId: 'hello' });
+    assert.ok(signal.expiresAt > signal.serverTime);
+
+    const runningPromise = new Promise((resolve, reject) => {
+      const timer = setTimeout(() => reject(new Error('race did not start after countdown')), timeoutMs);
+      socket.on('race:state', (state) => {
+        if (state.status !== 'running') return;
+        clearTimeout(timer);
+        resolve(state);
+      });
+    });
+    socket.emit('race:join');
+    guest.emit('race:join');
+    const running = await runningPromise;
+    assert.equal(running.routeId, joined.race.routeId);
+    assert.equal(running.participants.length, 2);
+    assert.ok(running.subscribedPlayerIds.includes(joined.selfId));
+    assert.ok(running.subscribedPlayerIds.includes(guestJoined.selfId));
   } finally {
+    guest.disconnect();
     socket.disconnect();
   }
 }
 
 await checkHealth();
 await checkPmtilesRange();
+await checkV11Assets();
 await checkBundle();
 await checkSocket();
 
