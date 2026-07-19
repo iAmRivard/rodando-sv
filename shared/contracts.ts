@@ -1,8 +1,20 @@
 export const CAR_BODIES = ['torogoz', 'volcan-gt', 'coyote-4x4'] as const;
 export const CAR_COLORS = ['cielo', 'copinol', 'magma', 'obsidiana', 'bosque', 'arena'] as const;
+export const RACE_ROUTE_IDS = [
+  'sprint-centro-v1',
+  'sprint-escalon-v1',
+  'sprint-monumento-v1',
+] as const;
+export const QUICK_MESSAGE_IDS = ['hello', 'race', 'follow', 'good-game'] as const;
+export const CLIENT_METRIC_NAMES = ['map-ready', 'first-drive', 'invite-shared'] as const;
+export const CLIENT_METRIC_BUCKETS = ['<1s', '1-3s', '3-5s', '>5s'] as const;
 
 export type CarBody = (typeof CAR_BODIES)[number];
 export type CarColor = (typeof CAR_COLORS)[number];
+export type RaceRouteId = (typeof RACE_ROUTE_IDS)[number];
+export type QuickMessageId = (typeof QUICK_MESSAGE_IDS)[number];
+export type ClientMetricName = (typeof CLIENT_METRIC_NAMES)[number];
+export type ClientMetricBucket = (typeof CLIENT_METRIC_BUCKETS)[number];
 
 export interface JoinProfile {
   nickname: string;
@@ -10,6 +22,34 @@ export interface JoinProfile {
   color: CarColor;
   resumeToken?: string;
 }
+
+export interface WorldJoinRequest extends JoinProfile {
+  roomCode?: string;
+}
+
+export type SocialAction =
+  | { kind: 'horn' }
+  | { kind: 'quick-message'; messageId: QuickMessageId };
+
+export interface SocialSignal {
+  signalId: string;
+  playerId: string;
+  action: SocialAction;
+  serverTime: number;
+  expiresAt: number;
+}
+
+export type ClientMetric =
+  | {
+      name: Exclude<ClientMetricName, 'invite-shared'>;
+      bucket: ClientMetricBucket;
+      device: 'mobile' | 'desktop';
+    }
+  | {
+      name: 'invite-shared';
+      bucket?: never;
+      device: 'mobile' | 'desktop';
+    };
 
 export interface PlayerStateInput {
   seq: number;
@@ -65,14 +105,21 @@ export interface RaceStanding {
 }
 
 export interface RaceState {
-  modeId: 'sprint-centro-v1';
+  modeId: 'ruta-relampago-v1';
+  routeId: RaceRouteId;
+  routeName: string;
+  routeLengthMeters: number;
+  nextRouteId: RaceRouteId;
+  roundNumber: number;
   raceId: string | null;
   status: RaceStatus;
   participants: RaceParticipant[];
   gates: RaceGate[];
   startsAt: number | null;
+  gridLocksAt: number | null;
   deadlineAt: number | null;
   resultsUntil: number | null;
+  subscribedPlayerIds: string[];
   standings: RaceStanding[];
 }
 
@@ -81,6 +128,8 @@ export interface WorldJoined {
   resumeToken: string;
   resumed: boolean;
   worldId: string;
+  roomCode: string;
+  roomCapacity: number;
   serverTime: number;
   spawn: SpawnPoint;
   players: PlayerSnapshot[];
@@ -104,6 +153,8 @@ export type SystemErrorCode =
   | 'RATE_LIMITED'
   | 'RACE_FULL'
   | 'RACE_LOCKED'
+  | 'ROOM_NOT_FOUND'
+  | 'ROOM_FULL'
   | 'INVALID_STATE';
 
 export interface SystemError {
@@ -113,10 +164,12 @@ export interface SystemError {
 }
 
 export interface ClientToServerEvents {
-  'world:join': (profile: JoinProfile) => void;
+  'world:join': (profile: WorldJoinRequest) => void;
   'player:state': (state: PlayerStateInput) => void;
   'race:join': () => void;
   'race:leave': () => void;
+  'social:action': (action: SocialAction) => void;
+  'client:metric': (metric: ClientMetric) => void;
 }
 
 export interface ServerToClientEvents {
@@ -125,5 +178,6 @@ export interface ServerToClientEvents {
   'player:left': (playerId: string) => void;
   'player:correction': (payload: PlayerCorrection) => void;
   'race:state': (payload: RaceState) => void;
+  'social:signal': (payload: SocialSignal) => void;
   'system:error': (payload: SystemError) => void;
 }

@@ -12,7 +12,7 @@ Recursos reutilizados:
 - `public/map-assets/styles/el-salvador.json`;
 - glyphs locales de Noto Sans;
 - cuatro señales WAV sintetizadas de motor, freno, cuenta regresiva y meta;
-- geometría de carrera extraída de su grafo vial occidental.
+- geometrías de carrera extraídas de su grafo vial occidental.
 
 No se incluyen Three.js, modelos 3D, historia, misiones, música ni el grafo vial completo.
 
@@ -34,22 +34,32 @@ El PMTiles distribuido es un *Produced Work* bajo ODbL. La aplicación muestra p
 [openstreetmap.org/copyright](https://www.openstreetmap.org/copyright). Esa atribución no debe
 ocultarse ni eliminarse.
 
-## Recorrido `sprint-centro-v1`
+## Recorridos de carrera
 
-`public/data/sprint-centro-v1.geojson` se extrajo una sola vez del grafo vial occidental del proyecto
-fuente. Dicho grafo deriva de OpenStreetMap mediante el snapshot nacional de Geofabrik publicado el
-12 de julio de 2026 a las 23:45:51 UTC (`el-salvador-260712.osm.pbf`, MD5
-`f3949ed1a850cd4f672fb3ad40033544`). La geometría derivada conserva ODbL y la atribución OSM.
+Los GeoJSON `sprint-centro-v1`, `sprint-escalon-v1` y `sprint-monumento-v1` se extrajeron una sola
+vez del grafo vial occidental del proyecto fuente. Dicho grafo deriva de OpenStreetMap mediante el
+snapshot nacional de Geofabrik publicado el 12 de julio de 2026 a las 23:45:51 UTC
+(`el-salvador-260712.osm.pbf`, MD5 `f3949ed1a850cd4f672fb3ad40033544`). Las geometrías derivadas
+conservan ODbL y la atribución OSM.
+
+- Centro: 1,010 m; aristas fuente `2971, 2822, 2770, 2647, 2628, 2610, 2604, 2477, 2321, 2207,
+  2128, 2045, 1931, 1890, 1854`.
+- Escalón: 999.61 m; aristas fuente `9078, 9217, 9311, 9433, 9524, 9731, 9814`.
+- Monumento: 1,092.63 m; aristas fuente `6544, 6595, 6603, 6674, 6748, 6923, 7018, 7032, 7134,
+  7197, 7252, 7336, 7347, 7361, 7393, 7432, 7452, 7482, 7493, 7508, 7470`.
 
 ## Tipografía y audio
 
 - **Noto Sans** se distribuye bajo SIL Open Font License 1.1.
-- Los cuatro WAV son señales PCM originales sintetizadas de forma determinista en el proyecto
-  fuente. No incorporan grabaciones, muestras descargadas ni contenido generado en runtime.
+- Los WAV de motor, freno, cuenta regresiva y meta son señales PCM sintetizadas de forma
+  determinista en el proyecto fuente.
+- `horn.wav` y `checkpoint.wav` son señales PCM originales de Rodando SV 1.1, sintetizadas offline
+  por `scripts/generate-v11-audio.mjs` a 22,050 Hz, mono y 16 bits.
+
+Ninguno de los WAV incorpora grabaciones, muestras descargadas ni contenido generado en runtime.
 
 ## Código
 
 El código propio de este repositorio se distribuye bajo MIT, salvo los recursos con licencia
 indicada arriba. MapLibre GL JS, PMTiles, React, Socket.IO y las demás dependencias conservan sus
 licencias respectivas declaradas por cada paquete.
-

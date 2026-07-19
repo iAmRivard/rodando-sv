@@ -1,17 +1,37 @@
-import { Crosshair, StopCircle } from '@phosphor-icons/react';
-import { useRef, type MutableRefObject, type PointerEvent as ReactPointerEvent } from 'react';
+import {
+  ChatCircleDots,
+  Crosshair,
+  SpeakerHigh,
+  StopCircle,
+  X,
+} from '@phosphor-icons/react';
+import {
+  useRef,
+  useState,
+  type MutableRefObject,
+  type PointerEvent as ReactPointerEvent,
+} from 'react';
+import type { SocialAction } from '../../shared/contracts';
 import type { DriveInput } from '../game/movement';
+import { QUICK_MESSAGES } from '../game/social';
 
 interface MobileControlsProps {
   inputRef: MutableRefObject<DriveInput>;
   disabled: boolean;
   onRecenter: () => void;
+  onSocialAction: (action: SocialAction) => void;
 }
 
-export function MobileControls({ inputRef, disabled, onRecenter }: MobileControlsProps) {
+export function MobileControls({
+  inputRef,
+  disabled,
+  onRecenter,
+  onSocialAction,
+}: MobileControlsProps) {
   const baseRef = useRef<HTMLDivElement>(null);
   const knobRef = useRef<HTMLDivElement>(null);
   const pointerRef = useRef<number | null>(null);
+  const [messagesOpen, setMessagesOpen] = useState(false);
 
   const resetJoystick = () => {
     pointerRef.current = null;
@@ -64,6 +84,49 @@ export function MobileControls({ inputRef, disabled, onRecenter }: MobileControl
       </div>
 
       <div className="mobile-controls__actions">
+        <div className="mobile-social-actions">
+          {messagesOpen && (
+            <div className="quick-message-menu" data-testid="quick-message-menu">
+              <div className="quick-message-menu__title">
+                <span>Señal rápida</span>
+                <button type="button" onClick={() => setMessagesOpen(false)} aria-label="Cerrar señales">
+                  <X size={17} weight="bold" aria-hidden="true" />
+                </button>
+              </div>
+              <div className="quick-message-menu__grid">
+                {QUICK_MESSAGES.map((message) => (
+                  <button
+                    key={message.id}
+                    type="button"
+                    onClick={() => {
+                      onSocialAction({ kind: 'quick-message', messageId: message.id });
+                      setMessagesOpen(false);
+                    }}
+                  >
+                    {message.label}
+                  </button>
+                ))}
+              </div>
+            </div>
+          )}
+          <button
+            className="control-button control-button--social"
+            type="button"
+            onClick={() => onSocialAction({ kind: 'horn' })}
+            aria-label="Tocar bocina"
+          >
+            <SpeakerHigh size={22} weight="fill" aria-hidden="true" />
+          </button>
+          <button
+            className={`control-button control-button--social${messagesOpen ? ' is-active' : ''}`}
+            type="button"
+            onClick={() => setMessagesOpen((open) => !open)}
+            aria-label="Abrir señales rápidas"
+            aria-expanded={messagesOpen}
+          >
+            <ChatCircleDots size={23} weight="fill" aria-hidden="true" />
+          </button>
+        </div>
         <button
           className="control-button control-button--recenter"
           type="button"

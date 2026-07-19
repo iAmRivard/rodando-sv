@@ -1,15 +1,18 @@
 import { useEffect, useRef, type MutableRefObject } from 'react';
 import type {
-  GeoJSONSourceSpecification,
+  GeoJSONSource,
   Map as MapLibreMap,
   Marker as MapLibreMarker,
 } from 'maplibre-gl';
-import type { JoinProfile } from '../../shared/contracts';
-import { MAP_BOUNDS, RACE_GATES } from '../../shared/world';
-import { distanceMeters } from '../../shared/geo';
+import type { JoinProfile, RaceGate, RaceState, SocialSignal } from '../../shared/contracts';
+import { distanceMeters, moveCoordinate } from '../../shared/geo';
+import { MAP_BOUNDS, MAX_PLAYER_SPEED_MPS } from '../../shared/world';
+import type { GhostPlayback } from '../game/ghost';
+import { sampleRouteGhost } from '../game/ghost';
 import type { PlayerBuffer } from '../game/interpolation';
 import { samplePlayer } from '../game/interpolation';
 import type { VehicleState } from '../game/movement';
+import { socialActionLabel } from '../game/social';
 import { warmMapEngine } from './preload';
 
 export interface OffscreenPlayer {
@@ -21,11 +24,21 @@ export interface OffscreenPlayer {
   angle: number;
 }
 
+export interface DriveFeedback {
+  skidding: boolean;
+  speedRatio: number;
+}
+
 interface MapSceneProps {
   profile: JoinProfile;
+  race: RaceState;
   localStateRef: MutableRefObject<VehicleState>;
+  driveFeedbackRef: MutableRefObject<DriveFeedback>;
   playerBuffersRef: MutableRefObject<Map<string, PlayerBuffer>>;
   serverClockOffsetRef: MutableRefObject<number>;
+  selfIdRef: MutableRefObject<string | null>;
+  socialSignalsRef: MutableRefObject<Map<string, SocialSignal>>;
+  ghostPlaybackRef: MutableRefObject<GhostPlayback>;
   recenterToken: number;
   onReady: () => void;
   onError: () => void;
@@ -36,6 +49,8 @@ interface RenderedMarker {
   marker: MapLibreMarker;
   root: HTMLDivElement;
   car: HTMLDivElement;
+  bubble: HTMLSpanElement;
+  signalId: string | null;
 }
 
 let protocolReady = false;
@@ -51,49 +66,75 @@ function createCarElement(profile: Pick<JoinProfile, 'body' | 'color'>): HTMLDiv
   leftLight.className = 'car-visual__light car-visual__light--left';
   const rightLight = document.createElement('span');
   rightLight.className = 'car-visual__light car-visual__light--right';
-  car.append(cabin, stripe, leftLight, rightLight);
+  const skid = document.createElement('span');
+  skid.className = 'car-visual__skid';
+  car.append(cabin, stripe, leftLight, rightLight, skid);
   return car;
 }
 
 function createMarkerElement(
   profile: Pick<JoinProfile, 'body' | 'color'>,
   nickname: string,
-  local: boolean,
-): { root: HTMLDivElement; car: HTMLDivElement } {
+  kind: 'local' | 'remote' | 'ghost',
+): Omit<RenderedMarker, 'marker'> {
   const root = document.createElement('div');
-  root.className = `player-marker${local ? ' player-marker--local' : ''}`;
+  root.className = `player-marker player-marker--${kind}`;
   root.setAttribute('role', 'img');
-  root.setAttribute('aria-label', local ? `Tu carro, ${nickname}` : `Jugador ${nickname}`);
-  if (!local) root.dataset.remotePlayer = 'true';
+  root.setAttribute(
+    'aria-label',
+    kind === 'local' ? `Tu carro, ${nickname}` : kind === 'ghost' ? 'Tu mejor recorrido' : `Jugador ${nickname}`,
+  );
+  if (kind === 'remote') root.dataset.remotePlayer = 'true';
 
   const label = document.createElement('span');
   label.className = 'player-marker__label';
-  label.textContent = local ? 'VOS' : nickname;
+  label.textContent = kind === 'local' ? 'VOS' : kind === 'ghost' ? 'TU MEJOR' : nickname;
   const car = createCarElement(profile);
   car.classList.add('player-marker__car');
-  root.append(label, car);
-  return { root, car };
+  const bubble = document.createElement('span');
+  bubble.className = 'player-marker__bubble';
+  bubble.hidden = true;
+  root.append(label, car, bubble);
+  return { root, car, bubble, signalId: null };
 }
 
-function gatesGeoJson(): GeoJSONSourceSpecification {
+function gatesGeoJson(gates: RaceGate[]) {
   return {
-    type: 'geojson',
-    data: {
-      type: 'FeatureCollection',
-      features: RACE_GATES.map((gate) => ({
-        type: 'Feature',
-        properties: { gate: gate.index, kind: gate.index === 0 ? 'start' : gate.index === 5 ? 'finish' : 'gate' },
-        geometry: { type: 'Point', coordinates: gate.center },
-      })),
-    },
+    type: 'FeatureCollection' as const,
+    features: gates.map((gate) => ({
+      type: 'Feature' as const,
+      properties: {
+        gate: gate.index,
+        kind: gate.index === 0 ? 'start' : gate.index === gates.length - 1 ? 'finish' : 'gate',
+      },
+      geometry: { type: 'Point' as const, coordinates: gate.center },
+    })),
   };
+}
+
+function updateBubble(rendered: RenderedMarker, signal: SocialSignal | undefined, serverNow: number): void {
+  if (!signal || signal.expiresAt <= serverNow) {
+    rendered.bubble.hidden = true;
+    rendered.signalId = null;
+    return;
+  }
+  if (rendered.signalId !== signal.signalId) {
+    rendered.signalId = signal.signalId;
+    rendered.bubble.textContent = socialActionLabel(signal.action);
+  }
+  rendered.bubble.hidden = false;
 }
 
 export function MapScene({
   profile,
+  race,
   localStateRef,
+  driveFeedbackRef,
   playerBuffersRef,
   serverClockOffsetRef,
+  selfIdRef,
+  socialSignalsRef,
+  ghostPlaybackRef,
   recenterToken,
   onReady,
   onError,
@@ -102,12 +143,25 @@ export function MapScene({
   const containerRef = useRef<HTMLDivElement>(null);
   const mapRef = useRef<MapLibreMap | null>(null);
   const followingRef = useRef(true);
+  const cameraCenterRef = useRef<[number, number]>([
+    localStateRef.current.longitude,
+    localStateRef.current.latitude,
+  ]);
+  const raceRef = useRef(race);
+  raceRef.current = race;
 
   useEffect(() => {
     followingRef.current = true;
     const map = mapRef.current;
     const current = localStateRef.current;
-    if (map) map.easeTo({ center: [current.longitude, current.latitude], duration: 280 });
+    cameraCenterRef.current = [current.longitude, current.latitude];
+    if (!map) return;
+    const reducedMotion = window.matchMedia('(prefers-reduced-motion: reduce)').matches;
+    if (reducedMotion) {
+      map.jumpTo({ center: [current.longitude, current.latitude] });
+    } else {
+      map.easeTo({ center: [current.longitude, current.latitude], duration: 280 });
+    }
   }, [recenterToken, localStateRef]);
 
   useEffect(() => {
@@ -116,9 +170,27 @@ export function MapScene({
     let map: MapLibreMap | null = null;
     let loaded = false;
     let localMarker: RenderedMarker | null = null;
+    let ghostMarker: RenderedMarker | null = null;
+    let appliedRouteId = '';
     let lastCameraAt = 0;
     let lastOffscreenAt = 0;
+    cameraCenterRef.current = [
+      localStateRef.current.longitude,
+      localStateRef.current.latitude,
+    ];
     const remoteMarkers = new Map<string, RenderedMarker>();
+    const reducedMotion = window.matchMedia('(prefers-reduced-motion: reduce)').matches;
+
+    const syncRoute = () => {
+      if (!map || !loaded) return;
+      const currentRace = raceRef.current;
+      if (appliedRouteId === currentRace.routeId) return;
+      const routeSource = map.getSource('sprint-route') as GeoJSONSource | undefined;
+      const gateSource = map.getSource('sprint-gates') as GeoJSONSource | undefined;
+      routeSource?.setData(`/data/${encodeURIComponent(currentRace.routeId)}.geojson`);
+      gateSource?.setData(gatesGeoJson(currentRace.gates));
+      appliedRouteId = currentRace.routeId;
+    };
 
     const createMap = async () => {
       try {
@@ -157,11 +229,12 @@ export function MapScene({
         map.on('load', () => {
           if (!map || disposed) return;
           loaded = true;
+          const currentRace = raceRef.current;
           map.setPitch(0);
           map.setBearing(0);
           map.addSource('sprint-route', {
             type: 'geojson',
-            data: '/data/sprint-centro-v1.geojson',
+            data: `/data/${encodeURIComponent(currentRace.routeId)}.geojson`,
           });
           map.addLayer({
             id: 'sprint-route-shadow',
@@ -177,7 +250,7 @@ export function MapScene({
             layout: { 'line-cap': 'round', 'line-join': 'round' },
             paint: { 'line-color': '#11bfd2', 'line-width': 3, 'line-opacity': 0.82 },
           });
-          map.addSource('sprint-gates', gatesGeoJson());
+          map.addSource('sprint-gates', { type: 'geojson', data: gatesGeoJson(currentRace.gates) });
           map.addLayer({
             id: 'sprint-gates',
             type: 'circle',
@@ -190,8 +263,9 @@ export function MapScene({
               'circle-opacity': 0.78,
             },
           });
+          appliedRouteId = currentRace.routeId;
 
-          const localElement = createMarkerElement(profile, profile.nickname, true);
+          const localElement = createMarkerElement(profile, profile.nickname, 'local');
           localMarker = {
             ...localElement,
             marker: new maplibregl.Marker({ element: localElement.root, anchor: 'center' })
@@ -207,19 +281,67 @@ export function MapScene({
         const render = (now: number) => {
           if (disposed || !map) return;
           const local = localStateRef.current;
+          const feedback = driveFeedbackRef.current;
+          const serverNow = Date.now() + serverClockOffsetRef.current;
+          syncRoute();
+
           if (localMarker) {
             localMarker.marker.setLngLat([local.longitude, local.latitude]);
-            localMarker.car.style.transform = `rotate(${local.heading}deg)`;
+            const scale = reducedMotion
+              ? 1
+              : 1 + Math.min(Math.abs(local.speed) / MAX_PLAYER_SPEED_MPS, 1) * 0.06;
+            localMarker.car.style.transform = `rotate(${local.heading}deg) scale(${scale})`;
+            localMarker.car.classList.toggle('is-skidding', feedback.skidding && !reducedMotion);
+            const selfId = selfIdRef.current;
+            updateBubble(localMarker, selfId ? socialSignalsRef.current.get(selfId) : undefined, serverNow);
+          }
+
+          const playback = ghostPlaybackRef.current;
+          const ghostSample = playback.active && playback.startsAt !== null && playback.ghost
+            ? sampleRouteGhost(playback.ghost, serverNow - playback.startsAt)
+            : null;
+          if (ghostSample) {
+            if (!ghostMarker) {
+              const element = createMarkerElement(profile, profile.nickname, 'ghost');
+              ghostMarker = {
+                ...element,
+                marker: new maplibregl.Marker({ element: element.root, anchor: 'center' })
+                  .setLngLat([ghostSample.longitude, ghostSample.latitude])
+                  .addTo(map),
+              };
+            }
+            ghostMarker.root.hidden = false;
+            ghostMarker.marker.setLngLat([ghostSample.longitude, ghostSample.latitude]);
+            ghostMarker.car.style.transform = `rotate(${ghostSample.heading}deg)`;
+          } else if (ghostMarker) {
+            ghostMarker.root.hidden = true;
           }
 
           if (loaded && followingRef.current && now - lastCameraAt >= 33) {
-            map.jumpTo({ center: [local.longitude, local.latitude], pitch: 0, bearing: 0 });
+            const lookaheadMeters = reducedMotion
+              ? 0
+              : Math.min(Math.max(local.speed, 0) / MAX_PLAYER_SPEED_MPS, 1) * 24;
+            const target = moveCoordinate(
+              [local.longitude, local.latitude],
+              local.heading,
+              lookaheadMeters,
+            );
+            if (reducedMotion) {
+              cameraCenterRef.current = target;
+            } else {
+              const previousCenter = cameraCenterRef.current;
+              cameraCenterRef.current = [
+                previousCenter[0] + (target[0] - previousCenter[0]) * 0.24,
+                previousCenter[1] + (target[1] - previousCenter[1]) * 0.24,
+              ];
+            }
+            map.jumpTo({ center: cameraCenterRef.current, pitch: 0, bearing: 0 });
             lastCameraAt = now;
           }
 
-          const targetServerTime = Date.now() + serverClockOffsetRef.current - 120;
+          const targetServerTime = serverNow - 120;
           const activeIds = new Set<string>();
-          const sampled: Array<ReturnType<typeof samplePlayer>> = [];
+          const sampled: NonNullable<ReturnType<typeof samplePlayer>>[] = [];
           playerBuffersRef.current.forEach((buffer, playerId) => {
             const player = samplePlayer(buffer, targetServerTime);
             if (!player) return;
@@ -227,7 +349,7 @@ export function MapScene({
             sampled.push(player);
             let rendered = remoteMarkers.get(playerId);
             if (!rendered) {
-              const element = createMarkerElement(player, player.nickname, false);
+              const element = createMarkerElement(player, player.nickname, 'remote');
               rendered = {
                 ...element,
                 marker: new maplibregl.Marker({ element: element.root, anchor: 'center' })
@@ -238,6 +360,7 @@ export function MapScene({
             }
             rendered.marker.setLngLat([player.longitude, player.latitude]);
             rendered.car.style.transform = `rotate(${player.heading}deg)`;
+            updateBubble(rendered, socialSignalsRef.current.get(playerId), serverNow);
           });
 
           remoteMarkers.forEach((rendered, playerId) => {
@@ -255,7 +378,6 @@ export function MapScene({
             const marginX = Math.min(76, width * 0.2);
             const marginY = Math.min(96, height * 0.22);
             const indicators = sampled
-              .filter((player): player is NonNullable<typeof player> => Boolean(player))
               .filter((player) => !map!.getBounds().contains([player.longitude, player.latitude]))
               .map((player) => {
                 const point = map!.project([player.longitude, player.latitude]);
@@ -300,18 +422,23 @@ export function MapScene({
       cancelAnimationFrame(frameId);
       onOffscreenChange([]);
       localMarker?.marker.remove();
+      ghostMarker?.marker.remove();
       remoteMarkers.forEach(({ marker }) => marker.remove());
       map?.remove();
       mapRef.current = null;
     };
   }, [
+    driveFeedbackRef,
+    ghostPlaybackRef,
     localStateRef,
     onError,
     onOffscreenChange,
     onReady,
     playerBuffersRef,
     profile,
+    selfIdRef,
     serverClockOffsetRef,
+    socialSignalsRef,
   ]);
 
   return (

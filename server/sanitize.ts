@@ -1,13 +1,23 @@
 import {
   CAR_BODIES,
   CAR_COLORS,
+  CLIENT_METRIC_BUCKETS,
+  CLIENT_METRIC_NAMES,
+  QUICK_MESSAGE_IDS,
   type CarBody,
   type CarColor,
+  type ClientMetric,
   type JoinProfile,
+  type SocialAction,
+  type WorldJoinRequest,
 } from '../shared/contracts.js';
 
 const allowedBodies = new Set<string>(CAR_BODIES);
 const allowedColors = new Set<string>(CAR_COLORS);
+const allowedQuickMessages = new Set<string>(QUICK_MESSAGE_IDS);
+const allowedMetricNames = new Set<string>(CLIENT_METRIC_NAMES);
+const allowedMetricBuckets = new Set<string>(CLIENT_METRIC_BUCKETS);
+const ROOM_CODE_PATTERN = /^[23456789ABCDEFGHJKLMNPQRSTUVWXYZ]{8}$/;
 
 function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === 'object' && value !== null && !Array.isArray(value);
@@ -51,4 +61,62 @@ export function parseJoinProfile(value: unknown): JoinProfile | null {
     if (token.length >= 16) profile.resumeToken = token;
   }
   return profile;
+}
+
+export function sanitizeRoomCode(value: unknown): string | null {
+  if (typeof value !== 'string') return null;
+  const code = value.trim().toUpperCase();
+  return ROOM_CODE_PATTERN.test(code) ? code : null;
+}
+
+export function parseWorldJoinRequest(value: unknown): WorldJoinRequest | null {
+  if (!isRecord(value)) return null;
+  const profile = parseJoinProfile(value);
+  if (!profile) return null;
+  if (value.roomCode === undefined || value.roomCode === null || value.roomCode === '') {
+    return profile;
+  }
+  const roomCode = sanitizeRoomCode(value.roomCode);
+  return roomCode ? { ...profile, roomCode } : null;
+}
+
+export function parseSocialAction(value: unknown): SocialAction | null {
+  if (!isRecord(value)) return null;
+  if (value.kind === 'horn') return { kind: 'horn' };
+  if (
+    value.kind === 'quick-message' &&
+    typeof value.messageId === 'string' &&
+    allowedQuickMessages.has(value.messageId)
+  ) {
+    return {
+      kind: 'quick-message',
+      messageId: value.messageId as Extract<SocialAction, { kind: 'quick-message' }>['messageId'],
+    };
+  }
+  return null;
+}
+
+export function parseClientMetric(value: unknown): ClientMetric | null {
+  if (
+    !isRecord(value) ||
+    typeof value.name !== 'string' ||
+    !allowedMetricNames.has(value.name) ||
+    (value.device !== 'mobile' && value.device !== 'desktop')
+  ) {
+    return null;
+  }
+  const isInviteMetric = value.name === 'invite-shared';
+  if (
+    (isInviteMetric && value.bucket !== undefined) ||
+    (!isInviteMetric &&
+      (typeof value.bucket !== 'string' || !allowedMetricBuckets.has(value.bucket)))
+  ) {
+    return null;
+  }
+  if (isInviteMetric) return { name: 'invite-shared', device: value.device };
+  return {
+    name: value.name as Exclude<ClientMetric['name'], 'invite-shared'>,
+    device: value.device,
+    bucket: value.bucket as NonNullable<ClientMetric['bucket']>,
+  };
 }

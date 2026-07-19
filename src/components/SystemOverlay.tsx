@@ -7,6 +7,7 @@ interface SystemOverlayProps {
   mapStatus: MapStatus;
   systemError: SystemError | null;
   onRetryMap: () => void;
+  onJoinPublicRoom: () => void;
   onLeave: () => void;
 }
 
@@ -15,8 +16,27 @@ export function SystemOverlay({
   mapStatus,
   systemError,
   onRetryMap,
+  onJoinPublicRoom,
   onLeave,
 }: SystemOverlayProps) {
+  if (systemError?.code === 'ROOM_NOT_FOUND' || systemError?.code === 'ROOM_FULL') {
+    return (
+      <div className="blocking-state" role="alert">
+        <WifiSlash size={30} weight="fill" aria-hidden="true" />
+        <h2>Sala no disponible</h2>
+        <p>
+          {systemError.code === 'ROOM_FULL'
+            ? 'La sala de la invitación ya está llena.'
+            : 'La invitación ya no corresponde a una sala activa.'}
+        </p>
+        <div className="blocking-state__actions">
+          <button type="button" onClick={onJoinPublicRoom}>Entrar a otra sala pública</button>
+          <button type="button" className="text-button" onClick={onLeave}>Volver</button>
+        </div>
+      </div>
+    );
+  }
+
   if (mapStatus === 'error') {
     return (
       <div className="blocking-state" role="alert">
@@ -33,7 +53,7 @@ export function SystemOverlay({
       <div className="blocking-state" role="alert">
         <WifiSlash size={30} weight="fill" aria-hidden="true" />
         <h2>El servidor está lleno</h2>
-        <p>Hay 32 jugadores conectados. Probá de nuevo en un momento.</p>
+        <p>No hay cupo disponible. Probá de nuevo en un momento.</p>
         <button type="button" onClick={onLeave}>Volver</button>
       </div>
     );

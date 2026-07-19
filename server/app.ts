@@ -5,6 +5,7 @@ import type {
   ClientToServerEvents,
   ServerToClientEvents,
 } from '../shared/contracts.js';
+import { ROOM_CAPACITY } from '../shared/world.js';
 import { loadServerConfig, type ServerConfig } from './config.js';
 import { createLogger } from './logger.js';
 import { GameWorld, type GameWorldOptions } from './world.js';
@@ -38,7 +39,15 @@ function sendHealth(
 }
 
 export function createRealtimeServer(options: RealtimeServerOptions = {}): RealtimeServer {
-  const config = { ...loadServerConfig(), ...options.config };
+  const mergedConfig = { ...loadServerConfig(), ...options.config };
+  const config: ServerConfig = {
+    ...mergedConfig,
+    roomCapacity: Math.min(
+      ROOM_CAPACITY,
+      mergedConfig.maxPlayers,
+      mergedConfig.roomCapacity,
+    ),
+  };
   const logger = createLogger(config.logLevel);
   let world: GameWorld;
   const httpServer = createServer((request, response) => {

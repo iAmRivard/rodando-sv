@@ -30,10 +30,11 @@ function cleanNickname(value: string): string {
 }
 
 interface JoinScreenProps {
+  roomCode?: string;
   onPlay: (profile: JoinProfile) => void;
 }
 
-export function JoinScreen({ onPlay }: JoinScreenProps) {
+export function JoinScreen({ roomCode, onPlay }: JoinScreenProps) {
   const saved = loadProfile();
   const [nickname, setNickname] = useState(saved.nickname);
   const [body, setBody] = useState<CarBody>(saved.body);
@@ -64,7 +65,12 @@ export function JoinScreen({ onPlay }: JoinScreenProps) {
         <div className="join-copy">
           <p className="eyebrow">San Salvador en tiempo real</p>
           <h1 id="join-title">Elegí tu carro. Salí a rodar.</h1>
-          <p>Recorré El Salvador y encontrá a otros jugadores en el mapa.</p>
+          <p className="join-description">Recorré El Salvador y encontrá a otros jugadores en el mapa.</p>
+          {roomCode && (
+            <p className="join-room" data-testid="requested-room">
+              Entrás a la sala <strong>{roomCode}</strong>
+            </p>
+          )}
         </div>
         <div className="garage-stage" aria-hidden="true">
           <span className="garage-stage__lane" />

@@ -1,32 +1,45 @@
 import { randomBytes, randomUUID } from 'node:crypto';
 import type { Server, Socket } from 'socket.io';
 import type {
+  ClientMetricName,
   ClientToServerEvents,
   JoinProfile,
+  PlayerCorrection,
   PlayerSnapshot,
   PlayerStateInput,
+  RaceState,
   ServerToClientEvents,
+  SocialAction,
   SpawnPoint,
   SystemError,
   WorldJoined,
 } from '../shared/contracts.js';
+import { distanceMeters } from '../shared/geo.js';
+import { SOCIAL_CONFIG } from '../shared/world.js';
 import type { ServerConfig } from './config.js';
 import type { Logger } from './logger.js';
+import { AnonymousMetrics, type OperationalAggregate } from './metrics.js';
 import { validateMovement } from './movement.js';
-import { RaceManager, type RaceManagerOptions } from './race.js';
 import { SlidingWindowRateLimiter } from './rate-limit.js';
-import { parseJoinProfile } from './sanitize.js';
+import { type RaceManagerOptions } from './race.js';
+import { RoomDirectory, type RoomRuntime } from './rooms.js';
+import {
+  parseClientMetric,
+  parseJoinProfile,
+  parseSocialAction,
+  sanitizeRoomCode,
+} from './sanitize.js';
 import { selectSpawnPoint } from './spawn.js';
 
 type GameServer = Server<ClientToServerEvents, ServerToClientEvents>;
 type GameSocket = Socket<ClientToServerEvents, ServerToClientEvents>;
-const JOINED_PLAYERS_ROOM = 'world:san-salvador:joined';
 const DEFAULT_JOIN_TIMEOUT_MS = 10_000;
 const INITIAL_MOVEMENT_CREDIT_METERS = 5;
 
 interface ActivePlayer {
   playerId: string;
   socketId: string;
+  roomCode: string;
   profile: Omit<JoinProfile, 'resumeToken'>;
   resumeToken: string;
   spawn: SpawnPoint;
@@ -36,10 +49,14 @@ interface ActivePlayer {
   movementCreditMeters: number;
   limiter: SlidingWindowRateLimiter;
   lastRateErrorAt: number;
+  lastHornAt: number;
+  lastQuickMessageAt: number;
+  seenMetrics: Set<ClientMetricName>;
 }
 
 interface DetachedSession {
   playerId: string;
+  roomCode: string;
   profile: Omit<JoinProfile, 'resumeToken'>;
   resumeToken: string;
   spawn: SpawnPoint;
@@ -47,6 +64,8 @@ interface DetachedSession {
   lastSequence: number;
   lastAcceptedAt: number;
   movementCreditMeters: number;
+  lastHornAt: number;
+  lastQuickMessageAt: number;
   expiresAt: number;
 }
 
@@ -55,8 +74,11 @@ export interface GameWorldOptions {
   random?: () => number;
   playerIdFactory?: () => string;
   tokenFactory?: () => string;
+  signalIdFactory?: () => string;
+  roomCodeFactory?: () => string;
   race?: RaceManagerOptions;
   joinTimeoutMs?: number;
+  metricsIntervalMs?: number;
 }
 
 export interface WorldHealth {
@@ -65,23 +87,44 @@ export interface WorldHealth {
   players: number;
   capacity: number;
   connections: number;
+  rooms: number;
+  roomCapacity: number;
+  reservedSessions: number;
+  occupancy: {
+    minimum: number;
+    maximum: number;
+    average: number;
+  };
+  metrics: {
+    activity: ReturnType<AnonymousMetrics['getActivity']>;
+    client: ReturnType<AnonymousMetrics['getClientAggregates']>;
+  };
+  rssBytes: number;
+  tickLagMs: number;
   uptimeSeconds: number;
 }
 
 function publicProfile(profile: JoinProfile): Omit<JoinProfile, 'resumeToken'> {
-  return {
-    nickname: profile.nickname,
-    body: profile.body,
-    color: profile.color,
-  };
+  return { nickname: profile.nickname, body: profile.body, color: profile.color };
 }
 
 function cloneSnapshot(snapshot: PlayerSnapshot): PlayerSnapshot {
   return { ...snapshot };
 }
 
+function rawRoomCode(value: unknown): { supplied: boolean; code: string | null } {
+  if (typeof value !== 'object' || value === null || Array.isArray(value)) {
+    return { supplied: false, code: null };
+  }
+  const candidate = (value as Record<string, unknown>).roomCode;
+  if (candidate === undefined || candidate === null || candidate === '') {
+    return { supplied: false, code: null };
+  }
+  return { supplied: true, code: sanitizeRoomCode(candidate) };
+}
+
 export class GameWorld {
-  readonly race: RaceManager;
+  readonly rooms: RoomDirectory;
 
   private readonly activePlayers = new Map<string, ActivePlayer>();
   private readonly socketPlayers = new Map<string, string>();
@@ -93,7 +136,12 @@ export class GameWorld {
   private readonly random: () => number;
   private readonly playerIdFactory: () => string;
   private readonly tokenFactory: () => string;
+  private readonly signalIdFactory: () => string;
   private readonly joinTimeoutMs: number;
+  private readonly metricsIntervalMs: number;
+  private readonly metrics: AnonymousMetrics;
+  private lastTickAt: number;
+  private lastTickLagMs = 0;
 
   constructor(
     private readonly io: GameServer,
@@ -104,18 +152,31 @@ export class GameWorld {
     this.now = options.now ?? Date.now;
     this.random = options.random ?? Math.random;
     this.playerIdFactory = options.playerIdFactory ?? randomUUID;
-    this.tokenFactory =
-      options.tokenFactory ?? (() => randomBytes(24).toString('base64url'));
+    this.tokenFactory = options.tokenFactory ?? (() => randomBytes(24).toString('base64url'));
+    this.signalIdFactory = options.signalIdFactory ?? randomUUID;
     this.joinTimeoutMs = Math.max(100, options.joinTimeoutMs ?? DEFAULT_JOIN_TIMEOUT_MS);
-    this.race = new RaceManager(options.race);
+    this.metricsIntervalMs = Math.max(1_000, options.metricsIntervalMs ?? 60_000);
     this.startedAt = this.now();
+    this.lastTickAt = this.startedAt;
+    this.metrics = new AnonymousMetrics(this.startedAt);
+    this.rooms = new RoomDirectory(config.worldId, {
+      capacity: config.roomCapacity,
+      codeFactory: options.roomCodeFactory,
+      race: {
+        ...options.race,
+        maxParticipants: options.race?.maxParticipants ?? config.roomCapacity,
+        random: options.race?.random ?? this.random,
+      },
+      now: this.now,
+    });
   }
 
   attach(socket: GameSocket): void {
-    if (this.connectedSockets.size >= this.config.maxPlayers) {
+    const connectionCeiling = this.config.maxPlayers + this.config.roomCapacity;
+    if (this.connectedSockets.size >= connectionCeiling) {
       const rejectionTimer = setTimeout(() => {
         if (!socket.connected) return;
-        this.emitError(socket, 'SERVER_FULL', 'El mundo está lleno. Intenta de nuevo pronto.', true);
+        this.emitError(socket, 'SERVER_FULL', 'El servidor está lleno. Intenta de nuevo pronto.', true);
         socket.disconnect(true);
       }, 25);
       rejectionTimer.unref();
@@ -124,12 +185,7 @@ export class GameWorld {
     this.connectedSockets.add(socket.id);
     const joinTimer = setTimeout(() => {
       if (this.socketPlayers.has(socket.id) || !socket.connected) return;
-      this.emitError(
-        socket,
-        'NOT_JOINED',
-        'La sesión de ingreso expiró. Vuelve a conectarte para jugar.',
-        true,
-      );
+      this.emitError(socket, 'NOT_JOINED', 'La sesión de ingreso expiró. Vuelve a conectarte.', true);
       socket.disconnect(true);
     }, this.joinTimeoutMs);
     joinTimer.unref();
@@ -138,87 +194,155 @@ export class GameWorld {
     socket.on('player:state', (state) => this.handlePlayerState(socket, state as unknown));
     socket.on('race:join', () => this.handleRaceJoin(socket));
     socket.on('race:leave', () => this.handleRaceLeave(socket));
+    socket.on('social:action', (action) => this.handleSocialAction(socket, action as unknown));
+    socket.on('client:metric', (metric) => this.handleClientMetric(socket, metric as unknown));
     socket.on('disconnect', () => this.handleDisconnect(socket));
   }
 
   tick(): void {
     const now = this.now();
+    const expectedInterval = 1_000 / this.config.snapshotHz;
+    this.lastTickLagMs = Math.max(0, now - this.lastTickAt - expectedInterval);
+    this.lastTickAt = now;
+    this.metrics.observeTickLag(this.lastTickLagMs);
     this.cleanupExpiredSessions(now);
-    const raceChanged = this.race.advance(now, this.publicPlayerMap());
-    if (raceChanged) {
-      if (this.race.getState().status === 'countdown') this.applyRaceGrid(now);
-      this.broadcastRaceState();
+
+    for (const room of this.rooms.rooms) {
+      const before = room.race.getState();
+      if (room.race.advance(now, this.publicPlayerMap(room))) {
+        const after = room.race.getState();
+        this.observeRaceTransition(before, after);
+        if (after.status === 'countdown') this.applyRaceGrid(room, now);
+        this.broadcastRaceState(room);
+      }
+      this.io.to(room.socketRoom).emit('world:snapshot', {
+        serverTime: now,
+        players: this.getSnapshots(room, now),
+      });
     }
-    this.io.to(JOINED_PLAYERS_ROOM).emit('world:snapshot', {
-      serverTime: now,
-      players: this.getSnapshots(now),
-    });
+
+    this.metrics.flushIfDue(
+      now,
+      this.logger,
+      this.operationalAggregate(),
+      this.metricsIntervalMs,
+    );
   }
 
   getHealth(): WorldHealth {
+    const operational = this.operationalAggregate();
     return {
       ok: true,
       worldId: this.config.worldId,
       players: this.activePlayers.size,
       capacity: this.config.maxPlayers,
       connections: this.connectedSockets.size,
+      rooms: this.rooms.size,
+      roomCapacity: this.rooms.capacity,
+      reservedSessions: this.sessions.size,
+      occupancy: {
+        minimum: operational.occupancyMinimum,
+        maximum: operational.occupancyMaximum,
+        average: operational.occupancyAverage,
+      },
+      metrics: {
+        activity: this.metrics.getActivity(),
+        client: this.metrics.getClientAggregates(),
+      },
+      rssBytes: process.memoryUsage().rss,
+      tickLagMs: Math.round(this.lastTickLagMs),
       uptimeSeconds: Math.max(0, Math.floor((this.now() - this.startedAt) / 1_000)),
     };
   }
 
-  private handleJoin(socket: GameSocket, rawProfile: unknown): void {
+  private handleJoin(socket: GameSocket, rawRequest: unknown): void {
     if (this.socketPlayers.has(socket.id)) {
       this.emitError(socket, 'INVALID_STATE', 'Ya ingresaste a este mundo.', true);
       return;
     }
-    const profile = parseJoinProfile(rawProfile);
+    const profile = parseJoinProfile(rawRequest);
     if (!profile) {
-      this.emitError(
-        socket,
-        'INVALID_PROFILE',
-        'Revisa el apodo, la carrocería y el color.',
-        true,
-      );
+      this.emitError(socket, 'INVALID_PROFILE', 'Revisa el apodo, la carrocería y el color.', true);
+      return;
+    }
+    const requestedRoom = rawRoomCode(rawRequest);
+    if (requestedRoom.supplied && !requestedRoom.code) {
+      this.metrics.recordActivity('inviteJoinFailure');
+      this.emitError(socket, 'ROOM_NOT_FOUND', 'El enlace de sala no es válido.', true);
       return;
     }
 
     const now = this.now();
     this.cleanupExpiredSessions(now);
-    if (this.activePlayers.size >= this.config.maxPlayers) {
-      this.emitError(socket, 'SERVER_FULL', 'El mundo está lleno. Intenta de nuevo pronto.', true);
-      return;
+    let resumable = profile.resumeToken ? this.sessions.get(profile.resumeToken) : undefined;
+    let supersededSession: DetachedSession | undefined;
+    if (
+      resumable &&
+      requestedRoom.code &&
+      requestedRoom.code !== resumable.roomCode
+    ) {
+      supersededSession = resumable;
+      resumable = undefined;
     }
-    const resumable = profile.resumeToken
-      ? this.sessions.get(profile.resumeToken)
-      : undefined;
-    if (resumable && resumable.expiresAt > now) {
+    if (resumable && (!requestedRoom.code || requestedRoom.code === resumable.roomCode)) {
+      const room = this.rooms.get(resumable.roomCode);
+      if (room) {
+        this.sessions.delete(resumable.resumeToken);
+        const active: ActivePlayer = {
+          ...resumable,
+          profile: publicProfile(profile),
+          socketId: socket.id,
+          resumeToken: this.tokenFactory(),
+          snapshot: {
+            ...resumable.snapshot,
+            nickname: profile.nickname,
+            body: profile.body,
+            color: profile.color,
+            serverTime: now,
+          },
+          lastSequence: -1,
+          lastAcceptedAt: now,
+          movementCreditMeters: INITIAL_MOVEMENT_CREDIT_METERS,
+          limiter: new SlidingWindowRateLimiter(15),
+          lastRateErrorAt: 0,
+          lastHornAt: resumable.lastHornAt,
+          lastQuickMessageAt: resumable.lastQuickMessageAt,
+          seenMetrics: new Set(),
+        };
+        this.activate(socket, active, room, true);
+        return;
+      }
       this.sessions.delete(resumable.resumeToken);
-      const token = this.tokenFactory();
-      const active: ActivePlayer = {
-        ...resumable,
-        profile: publicProfile(profile),
-        socketId: socket.id,
-        resumeToken: token,
-        snapshot: {
-          ...resumable.snapshot,
-          nickname: profile.nickname,
-          body: profile.body,
-          color: profile.color,
-          serverTime: now,
-        },
-        lastSequence: -1,
-        lastAcceptedAt: now,
-        movementCreditMeters: INITIAL_MOVEMENT_CREDIT_METERS,
-        limiter: new SlidingWindowRateLimiter(15),
-        lastRateErrorAt: 0,
-      };
-      this.activate(socket, active, true);
+    }
+
+    const reservationCredit = supersededSession ? 1 : 0;
+    if (
+      this.activePlayers.size + this.sessions.size - reservationCredit >=
+      this.config.maxPlayers
+    ) {
+      this.emitError(socket, 'SERVER_FULL', 'El servidor está lleno. Intenta de nuevo pronto.', true);
       return;
     }
 
-    const spawn = selectSpawnPoint(this.getSnapshots(now), this.random);
+    const roomCountBefore = this.rooms.size;
+    const resolution = this.rooms.resolve(requestedRoom.code ?? undefined);
+    if (resolution.kind === 'not-found') {
+      this.metrics.recordActivity('inviteJoinFailure');
+      this.emitError(socket, 'ROOM_NOT_FOUND', 'La sala ya no está disponible.', true);
+      return;
+    }
+    if (resolution.kind === 'full') {
+      this.metrics.recordActivity('inviteJoinFailure');
+      this.emitError(socket, 'ROOM_FULL', 'La sala está llena. Puedes entrar a otra.', true);
+      return;
+    }
+    if (this.rooms.size > roomCountBefore) this.metrics.recordActivity('roomCreated');
+    if (requestedRoom.code) this.metrics.recordActivity('inviteJoinSuccess');
+    if (supersededSession) this.expireSession(supersededSession, now);
+
+    const room = resolution.room;
+    const spawn = selectSpawnPoint(this.getOccupiedSnapshots(room, now), this.random);
     const playerId = this.playerIdFactory();
-    const token = this.tokenFactory();
     const snapshot: PlayerSnapshot = {
       playerId,
       nickname: profile.nickname,
@@ -233,8 +357,9 @@ export class GameWorld {
     const active: ActivePlayer = {
       playerId,
       socketId: socket.id,
+      roomCode: room.code,
       profile: publicProfile(profile),
-      resumeToken: token,
+      resumeToken: this.tokenFactory(),
       spawn,
       snapshot,
       lastSequence: -1,
@@ -242,21 +367,41 @@ export class GameWorld {
       movementCreditMeters: INITIAL_MOVEMENT_CREDIT_METERS,
       limiter: new SlidingWindowRateLimiter(15),
       lastRateErrorAt: 0,
+      lastHornAt: Number.NEGATIVE_INFINITY,
+      lastQuickMessageAt: Number.NEGATIVE_INFINITY,
+      seenMetrics: new Set(),
     };
-    this.activate(socket, active, false);
+    this.activate(socket, active, room, false);
   }
 
-  private activate(socket: GameSocket, player: ActivePlayer, resumed: boolean): void {
+  private activate(
+    socket: GameSocket,
+    player: ActivePlayer,
+    room: RoomRuntime,
+    resumed: boolean,
+  ): void {
+    const now = this.now();
     this.clearJoinTimer(socket.id);
     this.activePlayers.set(player.playerId, player);
     this.socketPlayers.set(socket.id, player.playerId);
-    void socket.join(JOINED_PLAYERS_ROOM);
+    this.rooms.activate(room, player.playerId);
+    void socket.join(room.socketRoom);
+
+    const before = room.race.getState();
+    if (room.race.onPlayerAvailable(player.snapshot, now)) {
+      const after = room.race.getState();
+      this.observeRaceTransition(before, after);
+      if (after.status === 'countdown') this.applyRaceGrid(room, now);
+      this.broadcastRaceState(room);
+    }
     const joined: WorldJoined = {
       selfId: player.playerId,
       resumeToken: player.resumeToken,
       resumed,
       worldId: this.config.worldId,
-      serverTime: this.now(),
+      roomCode: room.code,
+      roomCapacity: this.rooms.capacity,
+      serverTime: now,
       spawn: resumed
         ? {
             id: player.spawn.id,
@@ -265,44 +410,29 @@ export class GameWorld {
             heading: player.snapshot.heading,
           }
         : { ...player.spawn },
-      players: this.getSnapshots(this.now()),
-      race: this.race.getState(),
+      players: this.getSnapshots(room, now),
+      race: room.race.getState(),
     };
     socket.emit('world:joined', joined);
-    this.logger.info(resumed ? 'player_resumed' : 'player_joined', {
-      playerId: player.playerId,
-      players: this.activePlayers.size,
-    });
+    this.metrics.recordActivity(resumed ? 'resumes' : 'joins');
   }
 
   private handlePlayerState(socket: GameSocket, rawState: unknown): void {
     const player = this.playerForSocket(socket);
     if (!player) return;
+    const room = this.rooms.get(player.roomCode);
+    if (!room) return;
     const now = this.now();
     if (!player.limiter.accept(now)) {
       if (now - player.lastRateErrorAt >= 1_000) {
         player.lastRateErrorAt = now;
-        this.emitError(
-          socket,
-          'RATE_LIMITED',
-          'Estás enviando actualizaciones demasiado rápido.',
-          true,
-        );
+        this.emitError(socket, 'RATE_LIMITED', 'Estás enviando actualizaciones demasiado rápido.', true);
       }
       return;
     }
-    if (this.race.isControlLocked(player.playerId)) {
-      socket.emit('player:correction', {
-        reason: 'invalid',
-        state: cloneSnapshot(player.snapshot),
-      });
-      return;
-    }
+    if (room.race.isControlLocked(player.playerId)) return;
     if (typeof rawState !== 'object' || rawState === null) {
-      socket.emit('player:correction', {
-        reason: 'invalid',
-        state: cloneSnapshot(player.snapshot),
-      });
+      this.sendCorrection(socket, { reason: 'invalid', state: cloneSnapshot(player.snapshot) });
       return;
     }
 
@@ -318,7 +448,7 @@ export class GameWorld {
     );
     if (result.kind === 'ignored') return;
     if (result.kind === 'corrected') {
-      socket.emit('player:correction', result.correction);
+      this.sendCorrection(socket, result.correction);
       return;
     }
 
@@ -326,41 +456,104 @@ export class GameWorld {
     player.lastSequence = result.sequence;
     player.lastAcceptedAt = now;
     player.movementCreditMeters = result.movementCreditMeters;
-    if (this.race.onPlayerMovement(player.snapshot, now)) {
-      this.broadcastRaceState();
+    const before = room.race.getState();
+    if (room.race.onPlayerMovement(player.snapshot, now)) {
+      this.observeRaceTransition(before, room.race.getState());
+      this.broadcastRaceState(room);
     }
   }
 
   private handleRaceJoin(socket: GameSocket): void {
     const player = this.playerForSocket(socket);
     if (!player) return;
-    const result = this.race.join(player.snapshot, this.now());
+    const room = this.rooms.get(player.roomCode);
+    if (!room) return;
+    const before = room.race.getState();
+    const result = room.race.join(player.snapshot, this.now());
     if (result === 'full') {
-      this.emitError(socket, 'RACE_FULL', 'El sprint ya tiene ocho participantes.', true);
-      return;
-    }
-    if (result === 'too-far') {
-      this.emitError(
-        socket,
-        'RACE_LOCKED',
-        'Acércate a la salida del sprint para unirte.',
-        true,
-      );
+      this.emitError(socket, 'RACE_FULL', 'La playlist ya tiene doce participantes.', true);
       return;
     }
     if (result === 'joined') {
-      if (this.race.getState().status === 'countdown') this.applyRaceGrid(this.now());
-      this.broadcastRaceState();
+      this.metrics.recordActivity('playlistJoined');
+      const after = room.race.getState();
+      this.observeRaceTransition(before, after);
+      if (after.status === 'countdown') this.applyRaceGrid(room, this.now());
+      this.broadcastRaceState(room);
     }
   }
 
   private handleRaceLeave(socket: GameSocket): void {
     const player = this.playerForSocket(socket);
     if (!player) return;
-    if (this.race.leave(player.playerId, this.now())) {
-      if (this.race.getState().status === 'countdown') this.applyRaceGrid(this.now());
-      this.broadcastRaceState();
+    const room = this.rooms.get(player.roomCode);
+    if (!room) return;
+    const before = room.race.getState();
+    if (room.race.leave(player.playerId, this.now())) {
+      this.metrics.recordActivity('playlistLeft');
+      const after = room.race.getState();
+      this.observeRaceTransition(before, after);
+      if (after.status === 'countdown') this.applyRaceGrid(room, this.now());
+      this.broadcastRaceState(room);
     }
+  }
+
+  private handleSocialAction(socket: GameSocket, rawAction: unknown): void {
+    const player = this.playerForSocket(socket);
+    if (!player) return;
+    const action = parseSocialAction(rawAction);
+    if (!action) {
+      this.metrics.recordActivity('socialRejected');
+      return;
+    }
+    const now = this.now();
+    const lastSent = action.kind === 'horn' ? player.lastHornAt : player.lastQuickMessageAt;
+    const cooldown =
+      action.kind === 'horn'
+        ? SOCIAL_CONFIG.hornCooldownMs
+        : SOCIAL_CONFIG.quickMessageCooldownMs;
+    if (now - lastSent < cooldown) {
+      this.metrics.recordActivity('socialRejected');
+      return;
+    }
+    if (action.kind === 'horn') player.lastHornAt = now;
+    else player.lastQuickMessageAt = now;
+
+    const room = this.rooms.get(player.roomCode);
+    if (!room) return;
+    const signal = {
+      signalId: this.signalIdFactory(),
+      playerId: player.playerId,
+      action,
+      serverTime: now,
+      expiresAt:
+        now +
+        (action.kind === 'horn'
+          ? SOCIAL_CONFIG.hornTtlMs
+          : SOCIAL_CONFIG.quickMessageTtlMs),
+    };
+    for (const recipientId of room.activePlayerIds) {
+      const recipient = this.activePlayers.get(recipientId);
+      if (
+        recipient &&
+        distanceMeters(
+          [player.snapshot.longitude, player.snapshot.latitude],
+          [recipient.snapshot.longitude, recipient.snapshot.latitude],
+        ) <= SOCIAL_CONFIG.proximityMeters
+      ) {
+        this.io.to(recipient.socketId).emit('social:signal', signal);
+      }
+    }
+    this.metrics.recordActivity('socialSignals');
+  }
+
+  private handleClientMetric(socket: GameSocket, rawMetric: unknown): void {
+    const player = this.playerForSocket(socket);
+    if (!player) return;
+    const metric = parseClientMetric(rawMetric);
+    if (!metric || player.seenMetrics.has(metric.name)) return;
+    player.seenMetrics.add(metric.name);
+    this.metrics.recordClient(metric);
   }
 
   private handleDisconnect(socket: GameSocket): void {
@@ -372,9 +565,12 @@ export class GameWorld {
     this.socketPlayers.delete(socket.id);
     if (!player) return;
     this.activePlayers.delete(playerId);
+    const room = this.rooms.get(player.roomCode);
+    if (!room) return;
     const expiresAt = this.now() + this.config.resumeTtlMs;
     this.sessions.set(player.resumeToken, {
       playerId: player.playerId,
+      roomCode: player.roomCode,
       profile: player.profile,
       resumeToken: player.resumeToken,
       spawn: player.spawn,
@@ -382,28 +578,35 @@ export class GameWorld {
       lastSequence: player.lastSequence,
       lastAcceptedAt: player.lastAcceptedAt,
       movementCreditMeters: player.movementCreditMeters,
+      lastHornAt: player.lastHornAt,
+      lastQuickMessageAt: player.lastQuickMessageAt,
       expiresAt,
     });
-    socket.to(JOINED_PLAYERS_ROOM).emit('player:left', playerId);
-    this.logger.info('player_disconnected', {
-      playerId,
-      resumeUntil: expiresAt,
-      players: this.activePlayers.size,
-    });
+    this.rooms.detach(room, playerId);
+    socket.to(room.socketRoom).emit('player:left', playerId);
+    this.metrics.recordActivity('disconnects');
   }
 
   private cleanupExpiredSessions(now: number): void {
-    let raceChanged = false;
-    for (const [token, session] of this.sessions) {
+    for (const session of [...this.sessions.values()]) {
       if (session.expiresAt > now) continue;
-      this.sessions.delete(token);
-      const version = this.race.version;
-      this.race.removePlayer(session.playerId, now);
-      raceChanged ||= this.race.version !== version;
+      this.expireSession(session, now);
     }
-    if (raceChanged) {
-      if (this.race.getState().status === 'countdown') this.applyRaceGrid(now);
-      this.broadcastRaceState();
+  }
+
+  private expireSession(session: DetachedSession, now: number): void {
+    this.sessions.delete(session.resumeToken);
+    const room = this.rooms.get(session.roomCode);
+    if (!room) return;
+    const version = room.race.version;
+    const before = room.race.getState();
+    room.race.removePlayer(session.playerId, now);
+    const after = room.race.getState();
+    this.observeRaceTransition(before, after);
+    this.rooms.release(room, session.playerId);
+    if (this.rooms.get(room.code)) {
+      if (after.status === 'countdown') this.applyRaceGrid(room, now);
+      if (room.race.version !== version) this.broadcastRaceState(room);
     }
   }
 
@@ -417,20 +620,28 @@ export class GameWorld {
     return player;
   }
 
-  private publicPlayerMap(): Map<string, PlayerSnapshot> {
+  private publicPlayerMap(room: RoomRuntime): Map<string, PlayerSnapshot> {
     return new Map(
-      [...this.activePlayers].map(([playerId, player]) => [
-        playerId,
-        cloneSnapshot(player.snapshot),
-      ]),
+      [...room.activePlayerIds]
+        .map((playerId) => this.activePlayers.get(playerId))
+        .filter((player): player is ActivePlayer => player !== undefined)
+        .map((player) => [player.playerId, cloneSnapshot(player.snapshot)]),
     );
   }
 
-  private getSnapshots(serverTime: number): PlayerSnapshot[] {
-    return [...this.activePlayers.values()].map((player) => ({
-      ...player.snapshot,
-      serverTime,
-    }));
+  private getSnapshots(room: RoomRuntime, serverTime: number): PlayerSnapshot[] {
+    return [...room.activePlayerIds]
+      .map((playerId) => this.activePlayers.get(playerId))
+      .filter((player): player is ActivePlayer => player !== undefined)
+      .map((player) => ({ ...player.snapshot, serverTime }));
+  }
+
+  private getOccupiedSnapshots(room: RoomRuntime, serverTime: number): PlayerSnapshot[] {
+    const active = this.getSnapshots(room, serverTime);
+    const reserved = [...this.sessions.values()]
+      .filter((session) => session.roomCode === room.code)
+      .map((session) => ({ ...session.snapshot, serverTime }));
+    return [...active, ...reserved];
   }
 
   private emitError(
@@ -442,14 +653,25 @@ export class GameWorld {
     socket.emit('system:error', { code, message, recoverable });
   }
 
-  private broadcastRaceState(): void {
-    this.io.to(JOINED_PLAYERS_ROOM).emit('race:state', this.race.getState());
+  private sendCorrection(socket: GameSocket, correction: PlayerCorrection): void {
+    const metric = {
+      bounds: 'correctionsBounds',
+      speed: 'correctionsSpeed',
+      displacement: 'correctionsDisplacement',
+      invalid: 'correctionsInvalid',
+    } as const;
+    this.metrics.recordActivity(metric[correction.reason]);
+    socket.emit('player:correction', correction);
   }
 
-  private applyRaceGrid(now: number): void {
-    for (const placement of this.race.getReadyGridPlacements()) {
+  private broadcastRaceState(room: RoomRuntime): void {
+    this.io.to(room.socketRoom).emit('race:state', room.race.getState());
+  }
+
+  private applyRaceGrid(room: RoomRuntime, now: number): void {
+    for (const placement of room.race.getReadyGridPlacements()) {
       const player = this.activePlayers.get(placement.playerId);
-      if (!player) continue;
+      if (!player || player.roomCode !== room.code) continue;
       player.snapshot = {
         ...player.snapshot,
         longitude: placement.longitude,
@@ -460,11 +682,44 @@ export class GameWorld {
       };
       player.lastAcceptedAt = now;
       player.movementCreditMeters = INITIAL_MOVEMENT_CREDIT_METERS;
-      this.io.to(player.socketId).emit('player:correction', {
-        reason: 'displacement',
-        state: cloneSnapshot(player.snapshot),
-      });
+      const socket = this.io.sockets.sockets.get(player.socketId);
+      if (socket) {
+        socket.emit('player:correction', {
+          reason: 'displacement',
+          state: cloneSnapshot(player.snapshot),
+        });
+      }
     }
+  }
+
+  private observeRaceTransition(before: RaceState, after: RaceState): void {
+    if (before.status === 'countdown' && after.status === 'running') {
+      this.metrics.recordActivity('racesStarted');
+    }
+    const previousStatuses = new Map(
+      before.participants.map((participant) => [participant.playerId, participant.status]),
+    );
+    for (const participant of after.participants) {
+      const previous = previousStatuses.get(participant.playerId);
+      if (participant.status === 'finished' && previous !== 'finished') {
+        this.metrics.recordActivity('raceFinishes');
+      } else if (participant.status === 'dnf' && previous !== 'dnf') {
+        this.metrics.recordActivity('raceDnfs');
+      }
+    }
+  }
+
+  private operationalAggregate(): OperationalAggregate {
+    const occupancies = this.rooms.rooms.map((room) => this.rooms.occupancy(room));
+    const total = occupancies.reduce((sum, occupancy) => sum + occupancy, 0);
+    return {
+      rooms: this.rooms.size,
+      players: this.activePlayers.size,
+      reservedSessions: this.sessions.size,
+      occupancyMinimum: occupancies.length > 0 ? Math.min(...occupancies) : 0,
+      occupancyMaximum: occupancies.length > 0 ? Math.max(...occupancies) : 0,
+      occupancyAverage: occupancies.length > 0 ? total / occupancies.length : 0,
+    };
   }
 
   private clearJoinTimer(socketId: string): void {

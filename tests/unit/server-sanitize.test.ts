@@ -2,7 +2,13 @@ import { describe, expect, it } from 'vitest';
 import { loadServerConfig } from '../../server/config.js';
 import { validateMovement } from '../../server/movement.js';
 import { SlidingWindowRateLimiter } from '../../server/rate-limit.js';
-import { parseJoinProfile, sanitizeNickname } from '../../server/sanitize.js';
+import {
+  parseClientMetric,
+  parseJoinProfile,
+  parseSocialAction,
+  sanitizeNickname,
+  sanitizeRoomCode,
+} from '../../server/sanitize.js';
 import type { PlayerSnapshot } from '../../shared/contracts.js';
 import { moveCoordinate } from '../../shared/geo.js';
 
@@ -39,6 +45,27 @@ describe('profile sanitation', () => {
     ).toBeNull();
     expect(
       parseJoinProfile({ nickname: 'Luz', body: 'torogoz', color: '#fff' }),
+    ).toBeNull();
+  });
+
+  it('validates room codes, social actions and closed client metrics', () => {
+    expect(sanitizeRoomCode('abcdefgh')).toBe('ABCDEFGH');
+    expect(sanitizeRoomCode('ABC1EFGH')).toBeNull();
+    expect(parseSocialAction({ kind: 'horn' })).toEqual({ kind: 'horn' });
+    expect(parseSocialAction({ kind: 'quick-message', messageId: 'good-game' })).toEqual({
+      kind: 'quick-message',
+      messageId: 'good-game',
+    });
+    expect(parseSocialAction({ kind: 'quick-message', messageId: 'free-text' })).toBeNull();
+    expect(parseClientMetric({ name: 'map-ready', bucket: '1-3s', device: 'mobile' }))
+      .toEqual({ name: 'map-ready', bucket: '1-3s', device: 'mobile' });
+    expect(parseClientMetric({ name: 'map-ready', device: 'mobile' })).toBeNull();
+    expect(
+      parseClientMetric({
+        name: 'invite-shared',
+        bucket: '<1s',
+        device: 'desktop',
+      }),
     ).toBeNull();
   });
 });
@@ -207,8 +234,12 @@ describe('server limits', () => {
       LOG_LEVEL: 'verbose',
     });
     expect(config.maxPlayers).toBe(32);
+    expect(config.roomCapacity).toBe(12);
     expect(config.snapshotHz).toBe(10);
     expect(config.resumeTtlMs).toBe(20_000);
     expect(config.logLevel).toBe('info');
+
+    const constrained = loadServerConfig({ MAX_PLAYERS: '4', ROOM_CAPACITY: '12' });
+    expect(constrained.roomCapacity).toBe(4);
   });
 });

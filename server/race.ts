@@ -6,6 +6,7 @@ import type {
   RaceStanding,
   RaceState,
   RaceStatus,
+  RaceRouteId,
 } from '../shared/contracts.js';
 import {
   distanceMeters,
@@ -13,7 +14,12 @@ import {
   normalizeHeading,
   toRadians,
 } from '../shared/geo.js';
-import { RACE_CONFIG, RACE_GATES } from '../shared/world.js';
+import {
+  RACE_CONFIG,
+  RACE_GATES,
+  RACE_ROUTES,
+  type RaceRouteDefinition,
+} from '../shared/world.js';
 
 export interface RaceTiming {
   countdownMs: number;
@@ -22,11 +28,15 @@ export interface RaceTiming {
 }
 
 export interface RaceManagerOptions {
+  routes?: readonly RaceRouteDefinition[];
   gates?: readonly RaceGate[];
   timing?: Partial<RaceTiming>;
   maxParticipants?: number;
   corridorToleranceMeters?: number;
+  gridLockLeadMs?: number;
+  initialRouteIndex?: number;
   idFactory?: () => string;
+  random?: () => number;
 }
 
 export type RaceJoinResult = 'joined' | 'already' | 'full' | 'too-far';
@@ -36,11 +46,6 @@ type PublicPlayer = Pick<
   'playerId' | 'nickname' | 'longitude' | 'latitude'
 >;
 
-interface SessionBest {
-  nickname: string;
-  timeMs: number;
-}
-
 export interface RaceGridPlacement {
   gridPosition: number;
   longitude: number;
@@ -48,10 +53,26 @@ export interface RaceGridPlacement {
   heading: number;
 }
 
+interface SessionBest {
+  nickname: string;
+  timeMs: number;
+}
+
 const OFF_CORRIDOR_GRACE_MS = 3_000;
+const STALLED_GRID_GRACE_MS = 250;
 
 function cloneParticipant(participant: RaceParticipant): RaceParticipant {
   return { ...participant };
+}
+
+function cloneRoute(route: RaceRouteDefinition): RaceRouteDefinition {
+  return {
+    ...route,
+    gates: route.gates.map((gate) => ({
+      ...gate,
+      center: [...gate.center] as [number, number],
+    })),
+  };
 }
 
 function bearingDegrees(start: [number, number], end: [number, number]): number {
@@ -149,42 +170,82 @@ export function distanceToRaceCorridorMeters(
 }
 
 export class RaceManager {
-  readonly gates: RaceGate[];
   readonly timing: RaceTiming;
   readonly maxParticipants: number;
-  readonly corridorToleranceMeters: number;
+  readonly gridLockLeadMs: number;
 
+  private readonly routes: RaceRouteDefinition[];
+  private routeIndex: number;
   private status: RaceStatus = 'open';
   private raceId: string | null = null;
+  private roundNumber = 0;
   private current: RaceParticipant[] = [];
   private queued: RaceParticipant[] = [];
+  private readonly subscribed = new Set<string>();
   private startsAt: number | null = null;
+  private gridLocksAt: number | null = null;
   private deadlineAt: number | null = null;
   private resultsUntil: number | null = null;
+  private gridFinalized = false;
   private readonly offCorridorSince = new Map<string, number>();
-  private readonly sessionBest = new Map<string, SessionBest>();
+  private readonly sessionBests = new Map<RaceRouteId, Map<string, SessionBest>>();
   private readonly idFactory: () => string;
+  private readonly random: () => number;
   private revision = 0;
 
   constructor(options: RaceManagerOptions = {}) {
-    this.gates = (options.gates ?? RACE_GATES).map((gate) => ({
-      ...gate,
-      center: [...gate.center] as [number, number],
-    }));
-    if (this.gates.length < 2) throw new Error('A race requires at least two gates');
+    const routes = options.routes?.length
+      ? options.routes
+      : options.gates
+        ? [
+            {
+              ...RACE_ROUTES[0]!,
+              gates: options.gates.map((gate) => ({
+                ...gate,
+                center: [...gate.center] as [number, number],
+              })),
+              corridorToleranceMeters:
+                options.corridorToleranceMeters ?? RACE_CONFIG.corridorToleranceMeters,
+            },
+          ]
+        : RACE_ROUTES;
+    this.routes = routes.map(cloneRoute);
+    if (this.routes.some((route) => route.gates.length < 2)) {
+      throw new Error('Every race route requires at least two gates');
+    }
+    const requestedRoute = options.initialRouteIndex ?? 0;
+    this.routeIndex = Math.min(
+      this.routes.length - 1,
+      Math.max(0, Math.trunc(requestedRoute)),
+    );
     this.timing = {
       countdownMs: options.timing?.countdownMs ?? RACE_CONFIG.countdownMs,
       timeLimitMs: options.timing?.timeLimitMs ?? RACE_CONFIG.timeLimitMs,
       resultsMs: options.timing?.resultsMs ?? RACE_CONFIG.resultsMs,
     };
     this.maxParticipants = options.maxParticipants ?? RACE_CONFIG.maxParticipants;
-    this.corridorToleranceMeters =
-      options.corridorToleranceMeters ?? RACE_CONFIG.corridorToleranceMeters;
+    this.gridLockLeadMs = Math.max(
+      0,
+      options.gridLockLeadMs ?? RACE_CONFIG.gridLockLeadMs,
+    );
     this.idFactory = options.idFactory ?? randomUUID;
+    this.random = options.random ?? Math.random;
   }
 
   get version(): number {
     return this.revision;
+  }
+
+  get gates(): RaceGate[] {
+    return this.activeRoute.gates;
+  }
+
+  get corridorToleranceMeters(): number {
+    return this.activeRoute.corridorToleranceMeters;
+  }
+
+  isSubscribed(playerId: string): boolean {
+    return this.subscribed.has(playerId);
   }
 
   isControlLocked(playerId: string): boolean {
@@ -197,19 +258,27 @@ export class RaceManager {
   }
 
   getState(): RaceState {
+    const route = this.activeRoute;
     return {
       modeId: RACE_CONFIG.modeId,
+      routeId: route.id,
+      routeName: route.name,
+      routeLengthMeters: route.lengthMeters,
+      nextRouteId: this.nextRoute.id,
+      roundNumber: this.roundNumber,
       raceId: this.raceId,
       status: this.status,
       participants: [...this.current, ...this.queued].map(cloneParticipant),
-      gates: this.gates.map((gate) => ({
+      gates: route.gates.map((gate) => ({
         ...gate,
         center: [...gate.center] as [number, number],
       })),
       startsAt: this.startsAt,
+      gridLocksAt: this.gridLocksAt,
       deadlineAt: this.deadlineAt,
       resultsUntil: this.resultsUntil,
-      standings: this.getSessionStandings(),
+      subscribedPlayerIds: [...this.subscribed],
+      standings: this.getSessionStandings(route.id),
     };
   }
 
@@ -224,61 +293,51 @@ export class RaceManager {
   }
 
   join(player: PublicPlayer, now: number): RaceJoinResult {
-    if (this.findParticipant(player.playerId)) return 'already';
-    if (
-      distanceMeters(
-        [player.longitude, player.latitude],
-        this.gates[0]!.center,
-      ) > RACE_CONFIG.joinRadiusMeters
-    ) {
-      return 'too-far';
+    if (this.subscribed.has(player.playerId)) {
+      this.onPlayerAvailable(player, now);
+      return 'already';
     }
-
-    if (this.status === 'running' || this.status === 'results') {
-      if (this.queued.length >= this.maxParticipants) return 'full';
-      this.queued.push({
-        playerId: player.playerId,
-        nickname: player.nickname,
-        gridPosition: this.queued.length + 1,
-        checkpoint: 0,
-        status: 'queued',
-      });
-      this.touch();
-      return 'joined';
-    }
-
-    if (this.current.length >= this.maxParticipants) return 'full';
-    this.current.push({
-      playerId: player.playerId,
-      nickname: player.nickname,
-      gridPosition: this.current.length + 1,
-      checkpoint: 0,
-      status: 'ready',
-    });
-    if (this.status === 'open') this.beginCountdown(now);
+    if (this.subscribed.size >= this.maxParticipants) return 'full';
+    this.subscribed.add(player.playerId);
+    this.enroll(player, now);
     this.touch();
     return 'joined';
   }
 
+  onPlayerAvailable(player: PublicPlayer, now: number): boolean {
+    if (!this.subscribed.has(player.playerId)) return false;
+    const participant = this.findParticipant(player.playerId);
+    if (participant) {
+      if (participant.nickname === player.nickname) return false;
+      participant.nickname = player.nickname;
+      this.touch();
+      return true;
+    }
+    this.enroll(player, now);
+    this.touch();
+    return true;
+  }
+
   leave(playerId: string, now: number): boolean {
+    if (!this.subscribed.delete(playerId)) return false;
+
     const queuedIndex = this.queued.findIndex((entry) => entry.playerId === playerId);
     if (queuedIndex >= 0) {
       this.queued.splice(queuedIndex, 1);
       this.reorder(this.queued);
-      this.touch();
-      return true;
     }
 
     const currentIndex = this.current.findIndex((entry) => entry.playerId === playerId);
-    if (currentIndex < 0) return false;
-    if (this.status === 'countdown' || this.status === 'open') {
-      this.current.splice(currentIndex, 1);
-      this.reorder(this.current);
-      if (this.current.length === 0) this.resetToOpen();
-    } else if (this.status === 'running') {
-      this.current[currentIndex]!.status = 'dnf';
-      this.offCorridorSince.delete(playerId);
-      this.finishIfComplete(now);
+    if (currentIndex >= 0) {
+      if (this.status === 'countdown' || this.status === 'open') {
+        this.current.splice(currentIndex, 1);
+        this.reorder(this.current);
+        if (this.current.length === 0) this.resetToOpen();
+      } else if (this.status === 'running') {
+        this.current[currentIndex]!.status = 'dnf';
+        this.offCorridorSince.delete(playerId);
+        this.finishIfComplete(now);
+      }
     }
     this.touch();
     return true;
@@ -318,15 +377,16 @@ export class RaceManager {
 
     participant.checkpoint += 1;
     if (participant.checkpoint >= this.gates.length) {
-      const finishTimeMs = Math.max(0, now - this.startsAt);
       participant.status = 'finished';
-      participant.finishTimeMs = finishTimeMs;
-      const previous = this.sessionBest.get(player.playerId);
-      if (!previous || finishTimeMs < previous.timeMs) {
-        this.sessionBest.set(player.playerId, {
+      participant.finishTimeMs = Math.max(0, now - this.startsAt);
+      const routeBests = this.sessionBests.get(this.activeRoute.id) ?? new Map();
+      const previous = routeBests.get(player.playerId);
+      if (!previous || participant.finishTimeMs < previous.timeMs) {
+        routeBests.set(player.playerId, {
           nickname: participant.nickname,
-          timeMs: finishTimeMs,
+          timeMs: participant.finishTimeMs,
         });
+        this.sessionBests.set(this.activeRoute.id, routeBests);
       }
       this.finishIfComplete(now);
     }
@@ -336,17 +396,40 @@ export class RaceManager {
 
   advance(now: number, players: ReadonlyMap<string, PublicPlayer>): boolean {
     const previousRevision = this.revision;
+    if (
+      this.status === 'countdown' &&
+      !this.gridFinalized &&
+      this.gridLocksAt !== null &&
+      now >= this.gridLocksAt
+    ) {
+      this.shuffleCurrent();
+      this.gridFinalized = true;
+      if (this.startsAt !== null && now >= this.startsAt) {
+        this.startsAt = now + STALLED_GRID_GRACE_MS;
+      }
+      this.touch();
+    }
+
     if (this.status === 'countdown' && this.startsAt !== null && now >= this.startsAt) {
+      this.current = this.current.filter((participant) => players.has(participant.playerId));
+      if (this.current.length === 0) {
+        const hasActiveSubscriber = [...this.subscribed].some((playerId) =>
+          players.has(playerId),
+        );
+        if (hasActiveSubscriber) this.startSubscribedRaceOrOpen(now, players);
+        else this.resetToOpen();
+        this.touch();
+        return this.revision !== previousRevision;
+      }
       this.status = 'running';
+      this.gridLocksAt = null;
       this.deadlineAt = this.startsAt + this.timing.timeLimitMs;
       for (const participant of this.current) {
         const player = players.get(participant.playerId);
         if (
           player &&
-          distanceMeters(
-            [player.longitude, player.latitude],
-            this.gates[0]!.center,
-          ) <= this.gates[0]!.radiusMeters
+          distanceMeters([player.longitude, player.latitude], this.gates[0]!.center) <=
+            this.gates[0]!.radiusMeters
         ) {
           participant.status = 'racing';
           participant.checkpoint = 1;
@@ -367,22 +450,61 @@ export class RaceManager {
     }
 
     if (this.status === 'results' && this.resultsUntil !== null && now >= this.resultsUntil) {
-      this.startQueuedRaceOrOpen(now);
+      this.rotateRoute();
+      this.startSubscribedRaceOrOpen(now, players);
       this.touch();
     }
     return this.revision !== previousRevision;
+  }
+
+  private get activeRoute(): RaceRouteDefinition {
+    return this.routes[this.routeIndex]!;
+  }
+
+  private get nextRoute(): RaceRouteDefinition {
+    return this.routes[(this.routeIndex + 1) % this.routes.length]!;
   }
 
   private findParticipant(playerId: string): RaceParticipant | undefined {
     return [...this.current, ...this.queued].find((entry) => entry.playerId === playerId);
   }
 
+  private enroll(player: PublicPlayer, now: number): void {
+    const participant: RaceParticipant = {
+      playerId: player.playerId,
+      nickname: player.nickname,
+      gridPosition: 1,
+      checkpoint: 0,
+      status: 'ready',
+    };
+    const canEnterCountdown =
+      this.status === 'countdown' &&
+      this.gridLocksAt !== null &&
+      now < this.gridLocksAt &&
+      this.current.length < this.maxParticipants;
+
+    if (this.status === 'open' || canEnterCountdown) {
+      participant.gridPosition = this.current.length + 1;
+      this.current.push(participant);
+      if (this.status === 'open') this.beginCountdown(now);
+      return;
+    }
+
+    participant.gridPosition = this.queued.length + 1;
+    participant.status = 'queued';
+    this.queued.push(participant);
+  }
+
   private beginCountdown(now: number): void {
     this.status = 'countdown';
     this.raceId = this.idFactory();
+    this.roundNumber += 1;
     this.startsAt = now + this.timing.countdownMs;
+    this.gridLocksAt = Math.max(now, this.startsAt - this.gridLockLeadMs);
     this.deadlineAt = null;
     this.resultsUntil = null;
+    this.gridFinalized = false;
+    this.offCorridorSince.clear();
   }
 
   private finishIfComplete(now: number): void {
@@ -401,44 +523,68 @@ export class RaceManager {
     this.status = 'results';
     this.resultsUntil = now + this.timing.resultsMs;
     this.deadlineAt = null;
+    this.gridLocksAt = null;
     this.offCorridorSince.clear();
   }
 
-  private startQueuedRaceOrOpen(now: number): void {
-    this.current = this.queued.map((participant, index) => ({
-      ...participant,
-      gridPosition: index + 1,
-      checkpoint: 0,
-      status: 'ready',
-      finishTimeMs: undefined,
-    }));
+  private rotateRoute(): void {
+    this.routeIndex = (this.routeIndex + 1) % this.routes.length;
+  }
+
+  private startSubscribedRaceOrOpen(
+    now: number,
+    players: ReadonlyMap<string, PublicPlayer>,
+  ): void {
+    this.current = [...this.subscribed]
+      .map((playerId) => players.get(playerId))
+      .filter((player): player is PublicPlayer => player !== undefined)
+      .slice(0, this.maxParticipants)
+      .map((player, index) => ({
+        playerId: player.playerId,
+        nickname: player.nickname,
+        gridPosition: index + 1,
+        checkpoint: 0,
+        status: 'ready' as const,
+      }));
     this.queued = [];
-    if (this.current.length > 0) {
-      this.beginCountdown(now);
-    } else {
-      this.resetToOpen();
-    }
+    if (this.current.length > 0) this.beginCountdown(now);
+    else this.resetToOpen();
   }
 
   private resetToOpen(): void {
     this.status = 'open';
     this.raceId = null;
     this.current = [];
+    this.queued = [];
     this.startsAt = null;
+    this.gridLocksAt = null;
     this.deadlineAt = null;
     this.resultsUntil = null;
+    this.gridFinalized = false;
     this.offCorridorSince.clear();
   }
 
-  private getSessionStandings(): RaceStanding[] {
-    return [...this.sessionBest.entries()]
+  private getSessionStandings(routeId: RaceRouteId): RaceStanding[] {
+    return [...(this.sessionBests.get(routeId) ?? new Map()).entries()]
       .sort((left, right) => left[1].timeMs - right[1].timeMs)
       .map(([playerId, best], index) => ({
-        playerId,
-        nickname: best.nickname,
-        timeMs: best.timeMs,
-        position: index + 1,
-      }));
+      playerId,
+      nickname: best.nickname,
+      timeMs: best.timeMs,
+      position: index + 1,
+    }));
+  }
+
+  private shuffleCurrent(): void {
+    for (let index = this.current.length - 1; index > 0; index -= 1) {
+      const value = Math.min(Math.max(this.random(), 0), 0.999_999_999);
+      const target = Math.floor(value * (index + 1));
+      [this.current[index], this.current[target]] = [
+        this.current[target]!,
+        this.current[index]!,
+      ];
+    }
+    this.reorder(this.current);
   }
 
   private reorder(participants: RaceParticipant[]): void {
