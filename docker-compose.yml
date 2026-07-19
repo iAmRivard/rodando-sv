@@ -12,6 +12,7 @@ services:
       LOBBY_CAPACITY: ${LOBBY_CAPACITY:-32}
       SNAPSHOT_HZ: ${SNAPSHOT_HZ:-10}
       RESUME_TTL_MS: ${RESUME_TTL_MS:-20000}
+      GUIDES_ENABLED: ${GUIDES_ENABLED:-false}
       LOG_LEVEL: ${LOG_LEVEL:-info}
     expose:
       - "3000"

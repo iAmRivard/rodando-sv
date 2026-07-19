@@ -116,10 +116,22 @@ test('personalización, sala, presencia, señales y serie funcionan', async ({ b
     const secondPage = await newPlayer(secondContext, `Balam-${suffix.slice(-7)}`, roomCode);
     await expect(page.getByTestId('player-count')).toContainText('2 rodando');
     await expect(secondPage.getByTestId('player-count')).toContainText('2 rodando');
-    await expect(page.locator('[data-remote-player]')).toHaveCount(1);
+    await expect(page.locator('[data-remote-player][data-actor-type="human"]')).toHaveCount(1);
+    await expect.poll(
+      async () => page.locator('[data-actor-type="guide"]').count(),
+    ).toBeGreaterThan(0);
+    await expect(page.locator('.player-marker__guide-badge').first()).toHaveText('GUÍA');
+    await expect(page.locator('[data-actor-type="guide"]').first()).toHaveAttribute(
+      'aria-label',
+      /^Guía /,
+    );
 
     await page.keyboard.press('1');
-    await expect(secondPage.locator('.player-marker__bubble').filter({ hasText: '¡Hola!' })).toBeVisible();
+    await expect(
+      secondPage
+        .locator('[data-remote-player][data-actor-type="human"] .player-marker__bubble')
+        .filter({ hasText: '¡Hola!' }),
+    ).toBeVisible();
 
     if (testInfo.project.name.includes('mobile')) {
       await page.setViewportSize({ width: 915, height: 412 });

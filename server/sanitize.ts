@@ -42,6 +42,7 @@ export function sanitizeNickname(value: unknown): string | null {
 
 export function parseJoinProfile(value: unknown): JoinProfile | null {
   if (!isRecord(value)) return null;
+  if (Object.prototype.hasOwnProperty.call(value, 'actorType')) return null;
   const nickname = sanitizeNickname(value.nickname);
   if (
     nickname === null ||

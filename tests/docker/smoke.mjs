@@ -4,6 +4,7 @@ import { io } from 'socket.io-client';
 const baseUrl = new URL(process.env.BASE_URL ?? 'http://127.0.0.1');
 const timeoutMs = Number(process.env.SMOKE_TIMEOUT_MS ?? 10_000);
 const expectedRoomCapacity = Number(process.env.EXPECTED_LOBBY_CAPACITY ?? 32);
+const expectedGuidesEnabled = process.env.EXPECTED_GUIDES_ENABLED === '1';
 const routeAssets = [
   ['sprint-centro-v1', 1_010],
   ['sprint-escalon-v1', 999.61],
@@ -18,11 +19,23 @@ async function fetchWithTimeout(path, init = {}) {
   return response;
 }
 
+async function waitForCondition(label, predicate) {
+  const deadline = Date.now() + timeoutMs;
+  while (Date.now() < deadline) {
+    if (predicate()) return;
+    await new Promise((resolve) => setTimeout(resolve, 50));
+  }
+  throw new Error(`${label} timed out`);
+}
+
 async function checkHealth() {
+  let apiHealth;
   for (const path of ['/healthz', '/api/healthz']) {
     const response = await fetchWithTimeout(path);
     assert.equal(response.status, 200, `${path} must return 200`);
+    if (path === '/api/healthz') apiHealth = await response.json();
   }
+  assert.equal(apiHealth?.guides?.enabled, expectedGuidesEnabled);
 }
 
 async function checkPmtilesRange() {
@@ -126,6 +139,16 @@ async function checkSocket() {
     assert.equal(socket.io.engine.transport.name, 'websocket');
     assert.equal(guest.io.engine.transport.name, 'websocket');
 
+    let latestGuideSnapshot = null;
+    let guideGreeting = null;
+    socket.on('world:snapshot', (snapshot) => {
+      if (snapshot.players.some((player) => player.actorType === 'guide')) {
+        latestGuideSnapshot = snapshot;
+      }
+    });
+    socket.on('social:signal', (signal) => {
+      if (signal.playerId.startsWith('guide:')) guideGreeting = signal;
+    });
     const joinedPromise = new Promise((resolve, reject) => {
       const timer = setTimeout(() => reject(new Error('world:joined timed out')), timeoutMs);
       socket.once('world:joined', (payload) => {
@@ -149,6 +172,17 @@ async function checkSocket() {
     assert.equal(joined.race.modeId, 'ruta-relampago-v1');
     assert.equal(joined.race.heatCapacity, 12);
     assert.deepEqual(joined.race.queuedPlayerIds, []);
+    const joinedHumanCount = joined.players.filter((player) => player.actorType === 'human').length;
+    if (expectedGuidesEnabled && joinedHumanCount < 4) {
+      socket.emit('client:metric', { name: 'map-ready', bucket: '<1s', device: 'desktop' });
+      await waitForCondition('guide snapshot', () => latestGuideSnapshot !== null);
+      await waitForCondition('guide greeting', () => guideGreeting !== null);
+      assert.ok(latestGuideSnapshot.players.some((player) => player.actorType === 'guide'));
+      assert.deepEqual(guideGreeting.action, { kind: 'quick-message', messageId: 'hello' });
+      const health = await (await fetchWithTimeout('/api/healthz')).json();
+      assert.ok(health.guides.active >= 1);
+      assert.ok(health.players >= joinedHumanCount);
+    }
 
     const guestJoinedPromise = new Promise((resolve, reject) => {
       const timer = setTimeout(() => reject(new Error('invited world:joined timed out')), timeoutMs);
@@ -172,10 +206,13 @@ async function checkSocket() {
 
     const socialPromise = new Promise((resolve, reject) => {
       const timer = setTimeout(() => reject(new Error('social:signal timed out')), timeoutMs);
-      guest.once('social:signal', (payload) => {
+      const listener = (payload) => {
+        if (payload.playerId !== joined.selfId) return;
         clearTimeout(timer);
+        guest.off('social:signal', listener);
         resolve(payload);
-      });
+      };
+      guest.on('social:signal', listener);
     });
     socket.emit('social:action', { kind: 'quick-message', messageId: 'hello' });
     const signal = await socialPromise;

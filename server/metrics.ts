@@ -25,7 +25,10 @@ export type ActivityMetric =
   | 'correctionsBounds'
   | 'correctionsSpeed'
   | 'correctionsDisplacement'
-  | 'correctionsInvalid';
+  | 'correctionsInvalid'
+  | 'guideAdded'
+  | 'guideRemoved'
+  | 'guideGreetings';
 
 export interface ClientMetricAggregate {
   name: ClientMetric['name'];
@@ -60,6 +63,9 @@ export interface ActivityAggregate {
   correctionsSpeed: number;
   correctionsDisplacement: number;
   correctionsInvalid: number;
+  guideAdded: number;
+  guideRemoved: number;
+  guideGreetings: number;
 }
 
 export interface OperationalAggregate {
@@ -89,6 +95,9 @@ const EMPTY_ACTIVITY: ActivityAggregate = {
   correctionsSpeed: 0,
   correctionsDisplacement: 0,
   correctionsInvalid: 0,
+  guideAdded: 0,
+  guideRemoved: 0,
+  guideGreetings: 0,
 };
 
 export function entryOccupancyBucket(playerCount: number): EntryOccupancyBucket {

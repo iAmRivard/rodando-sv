@@ -92,16 +92,17 @@ async function connectClient(index) {
   });
   socket.on('world:snapshot', (snapshot) => {
     record.snapshots += 1;
-    const own = snapshot.players.find((player) => player.playerId === record.joined?.selfId);
+    const humanPlayers = snapshot.players.filter((player) => player.actorType === 'human');
+    const own = humanPlayers.find((player) => player.playerId === record.joined?.selfId);
     if (own) record.state = own;
     if (record.joined) {
-      if (snapshot.players.length > record.joined.roomCapacity) {
+      if (humanPlayers.length > record.joined.roomCapacity) {
         isolationError = new Error(
-          `${record.joined.roomCode} exposed ${snapshot.players.length} players above capacity ${record.joined.roomCapacity}.`,
+          `${record.joined.roomCode} exposed ${humanPlayers.length} humans above capacity ${record.joined.roomCapacity}.`,
         );
       }
       if (joinedAll) {
-        for (const player of snapshot.players) {
+        for (const player of humanPlayers) {
           const knownRoom = playerRooms.get(player.playerId);
           if (knownRoom && knownRoom !== record.joined.roomCode) {
             isolationError = new Error(

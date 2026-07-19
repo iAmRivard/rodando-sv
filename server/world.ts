@@ -9,6 +9,7 @@ import type {
   RaceState,
   ServerToClientEvents,
   SocialAction,
+  SocialSignal,
   SpawnPoint,
   SystemError,
   WorldJoined,
@@ -21,6 +22,15 @@ import {
 } from '../shared/world.js';
 import type { ServerConfig } from './config.js';
 import type { Logger } from './logger.js';
+import {
+  GUIDE_ADJUSTMENT_INTERVAL_MS,
+  GUIDE_GLOBAL_LIMIT,
+  GUIDE_MOVEMENT_INTERVAL_MS,
+  GuideManager,
+  guideTargetForHumanCount,
+  loadGuideRouteCatalog,
+  type GuideRoute,
+} from './guides.js';
 import {
   AnonymousMetrics,
   clientMetricDeduplicationKey,
@@ -96,6 +106,10 @@ export interface GameWorldOptions {
   race?: RaceManagerOptions;
   joinTimeoutMs?: number;
   metricsIntervalMs?: number;
+  guideRoutes?: readonly GuideRoute[];
+  guideAdjustmentIntervalMs?: number;
+  guideMovementIntervalMs?: number;
+  guideLimit?: number;
 }
 
 export interface WorldHealth {
@@ -107,6 +121,11 @@ export interface WorldHealth {
   rooms: number;
   roomCapacity: number;
   reservedSessions: number;
+  guides: {
+    enabled: boolean;
+    active: number;
+    limit: number;
+  };
   occupancy: {
     minimum: number;
     maximum: number;
@@ -158,6 +177,11 @@ export class GameWorld {
   private readonly joinTimeoutMs: number;
   private readonly metricsIntervalMs: number;
   private readonly metrics: AnonymousMetrics;
+  private readonly guideManagers = new Map<string, GuideManager>();
+  private readonly guideRoutes: readonly GuideRoute[];
+  private readonly guideAdjustmentIntervalMs: number;
+  private readonly guideMovementIntervalMs: number;
+  private readonly guideLimit: number;
   private lastTickAt: number;
   private lastTickLagMs = 0;
 
@@ -177,6 +201,21 @@ export class GameWorld {
     this.startedAt = this.now();
     this.lastTickAt = this.startedAt;
     this.metrics = new AnonymousMetrics(this.startedAt);
+    this.guideRoutes = config.guidesEnabled
+      ? options.guideRoutes ?? loadGuideRouteCatalog()
+      : [];
+    this.guideAdjustmentIntervalMs = Math.max(
+      0,
+      options.guideAdjustmentIntervalMs ?? GUIDE_ADJUSTMENT_INTERVAL_MS,
+    );
+    this.guideMovementIntervalMs = Math.max(
+      1,
+      options.guideMovementIntervalMs ?? GUIDE_MOVEMENT_INTERVAL_MS,
+    );
+    this.guideLimit = Math.max(
+      0,
+      Math.min(GUIDE_GLOBAL_LIMIT, Math.floor(options.guideLimit ?? GUIDE_GLOBAL_LIMIT)),
+    );
     this.rooms = new RoomDirectory(config.worldId, {
       capacity: config.lobbyCapacity,
       codeFactory: options.roomCodeFactory,
@@ -233,8 +272,35 @@ export class GameWorld {
     this.lastTickAt = now;
     this.metrics.observeTickLag(this.lastTickLagMs);
     this.cleanupExpiredSessions(now);
+    this.cleanupOrphanedGuideManagers();
 
-    for (const room of this.rooms.rooms) {
+    const rooms = [...this.rooms.rooms].sort(
+      (left, right) => left.createdAt - right.createdAt,
+    );
+    const humansByRoom = new Map(
+      rooms.map((room) => [room.code, this.getHumanSnapshots(room, now)]),
+    );
+    const guideTargets = new Map<string, number>();
+    let unallocatedGuides = this.guideLimit;
+    for (const room of rooms) {
+      const desired = guideTargetForHumanCount(humansByRoom.get(room.code)?.length ?? 0);
+      const allocated = Math.min(desired, unallocatedGuides);
+      guideTargets.set(room.code, allocated);
+      unallocatedGuides -= allocated;
+    }
+
+    let activeGuideCount = this.activeGuideCount();
+
+    for (const room of rooms) {
+      const humans = humansByRoom.get(room.code) ?? [];
+      const guideManager = this.reconcileGuides(
+        room,
+        humans,
+        Math.max(0, this.guideLimit - activeGuideCount),
+        guideTargets.get(room.code) ?? 0,
+        now,
+      );
+      activeGuideCount = this.activeGuideCount();
       const before = room.race.getState();
       if (
         room.race.advance(
@@ -250,8 +316,17 @@ export class GameWorld {
       }
       this.io.to(room.socketRoom).emit('world:snapshot', {
         serverTime: now,
-        players: this.getSnapshots(room, now),
+        players: this.getNetworkSnapshots(room, now),
       });
+      if (guideManager) {
+        this.sendGuideGreetings(
+          room,
+          guideManager,
+          humans,
+          guideTargets.get(room.code) ?? 0,
+          now,
+        );
+      }
     }
 
     this.metrics.flushIfDue(
@@ -273,6 +348,11 @@ export class GameWorld {
       rooms: this.rooms.size,
       roomCapacity: this.rooms.capacity,
       reservedSessions: this.sessions.size,
+      guides: {
+        enabled: this.config.guidesEnabled,
+        active: this.activeGuideCount(),
+        limit: this.guideLimit,
+      },
       occupancy: {
         minimum: operational.occupancyMinimum,
         maximum: operational.occupancyMaximum,
@@ -379,6 +459,7 @@ export class GameWorld {
     const playerId = this.playerIdFactory();
     const snapshot: PlayerSnapshot = {
       playerId,
+      actorType: 'human',
       nickname: profile.nickname,
       body: profile.body,
       color: profile.color,
@@ -447,7 +528,7 @@ export class GameWorld {
             heading: player.snapshot.heading,
           }
         : { ...player.spawn },
-      players: this.getSnapshots(room, now),
+      players: this.getNetworkSnapshots(room, now),
       race: room.race.getState(),
     };
     socket.emit('world:joined', joined);
@@ -666,6 +747,10 @@ export class GameWorld {
     const after = room.race.getState();
     this.observeRaceTransition(before, after);
     this.rooms.release(room, session.playerId);
+    if (!this.rooms.get(room.code)) {
+      this.disposeGuideManager(room.code);
+      return;
+    }
     if (this.rooms.get(room.code)) {
       if (this.shouldApplyGridAfterEvent(after, now)) this.applyRaceGrid(room, now);
       if (room.race.version !== version) this.broadcastRaceState(room);
@@ -691,7 +776,7 @@ export class GameWorld {
     );
   }
 
-  private getSnapshots(room: RoomRuntime, serverTime: number): PlayerSnapshot[] {
+  private getHumanSnapshots(room: RoomRuntime, serverTime: number): PlayerSnapshot[] {
     return [...room.activePlayerIds]
       .map((playerId) => this.activePlayers.get(playerId))
       .filter((player): player is ActivePlayer => player !== undefined)
@@ -699,11 +784,94 @@ export class GameWorld {
   }
 
   private getOccupiedSnapshots(room: RoomRuntime, serverTime: number): PlayerSnapshot[] {
-    const active = this.getSnapshots(room, serverTime);
+    const active = this.getHumanSnapshots(room, serverTime);
     const reserved = [...this.sessions.values()]
       .filter((session) => session.roomCode === room.code)
       .map((session) => ({ ...session.snapshot, serverTime }));
     return [...active, ...reserved];
+  }
+
+  private getNetworkSnapshots(room: RoomRuntime, serverTime: number): PlayerSnapshot[] {
+    const humans = this.getHumanSnapshots(room, serverTime);
+    const guides = this.guideManagers.get(room.code)?.snapshots(serverTime) ?? [];
+    return [...humans, ...guides];
+  }
+
+  private reconcileGuides(
+    room: RoomRuntime,
+    humans: readonly PlayerSnapshot[],
+    availableGlobalSlots: number,
+    targetLimit: number,
+    now: number,
+  ): GuideManager | null {
+    if (!this.config.guidesEnabled) return null;
+    let manager = this.guideManagers.get(room.code);
+    if (!manager && humans.length > 0) {
+      manager = new GuideManager({
+        routes: this.guideRoutes,
+        now: this.now,
+        adjustmentIntervalMs: this.guideAdjustmentIntervalMs,
+        movementIntervalMs: this.guideMovementIntervalMs,
+      });
+      this.guideManagers.set(room.code, manager);
+    }
+    if (!manager) return null;
+
+    manager.advance(now);
+    const change = manager.reconcile(humans, availableGlobalSlots, now, targetLimit);
+    for (const _addition of change.added) this.metrics.recordActivity('guideAdded');
+    for (const _removedId of change.removed) this.metrics.recordActivity('guideRemoved');
+    manager.pruneGreetedHumans(
+      new Set([...room.activePlayerIds, ...room.reservedPlayerIds]),
+    );
+    return manager;
+  }
+
+  private sendGuideGreetings(
+    room: RoomRuntime,
+    manager: GuideManager,
+    humans: readonly PlayerSnapshot[],
+    allocatedGuideCount: number,
+    now: number,
+  ): void {
+    if (allocatedGuideCount <= 0) return;
+    const guide = manager.snapshots(now)[0];
+    if (!guide) return;
+    for (const playerId of manager.ungreetedHumanIds(humans)) {
+      const recipient = this.activePlayers.get(playerId);
+      if (!recipient || recipient.roomCode !== room.code) continue;
+      if (!recipient.seenMetricKeys.has('map-ready')) continue;
+      const signal: SocialSignal = {
+        signalId: this.signalIdFactory(),
+        playerId: guide.playerId,
+        action: { kind: 'quick-message', messageId: 'hello' },
+        serverTime: now,
+        expiresAt: now + SOCIAL_CONFIG.quickMessageTtlMs,
+      };
+      this.io.to(recipient.socketId).emit('social:signal', signal);
+      manager.markGreeted(playerId);
+      this.metrics.recordActivity('guideGreetings');
+    }
+  }
+
+  private activeGuideCount(): number {
+    let count = 0;
+    for (const manager of this.guideManagers.values()) count += manager.size;
+    return count;
+  }
+
+  private cleanupOrphanedGuideManagers(): void {
+    for (const roomCode of this.guideManagers.keys()) {
+      if (this.rooms.get(roomCode)) continue;
+      this.disposeGuideManager(roomCode);
+    }
+  }
+
+  private disposeGuideManager(roomCode: string): void {
+    const manager = this.guideManagers.get(roomCode);
+    if (!manager) return;
+    for (const _removedId of manager.clear()) this.metrics.recordActivity('guideRemoved');
+    this.guideManagers.delete(roomCode);
   }
 
   private emitError(
