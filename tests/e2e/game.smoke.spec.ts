@@ -14,7 +14,7 @@ async function enterGame(
   await page.goto(path);
   await expect(page.getByTestId('join-screen')).toBeVisible();
   if (options.roomCode) {
-    await expect(page.getByTestId('requested-room')).toContainText(options.roomCode);
+    await expect(page.getByTestId('requested-room')).toBeVisible();
   }
 
   await page.getByLabel('Apodo').fill(nickname);
@@ -26,7 +26,7 @@ async function enterGame(
     await expect(body).toBeChecked();
     await expect(color).toBeChecked();
   }
-  await page.getByRole('button', { name: 'Jugar', exact: true }).click();
+  await page.getByRole('button', { name: 'Salir a rodar', exact: true }).click();
 
   await expect(page.getByTestId('game-screen')).toBeVisible();
   await expect(page.getByTestId('map-container')).toBeVisible();
@@ -54,10 +54,50 @@ function boxesOverlap(
     && first.y + first.height > second.y;
 }
 
+interface LocalPosition {
+  longitude: number;
+  latitude: number;
+}
+
+async function readLocalPosition(page: Page): Promise<LocalPosition> {
+  return page.locator('.player-marker--local').evaluate((element) => ({
+    longitude: Number((element as HTMLElement).dataset.longitude),
+    latitude: Number((element as HTMLElement).dataset.latitude),
+  }));
+}
+
+async function driveJoystick(
+  page: Page,
+  direction: { x: number; y: number },
+  holdMs = 650,
+  coastMs = 0,
+): Promise<{ before: LocalPosition; after: LocalPosition; coast: LocalPosition }> {
+  const joystick = page.locator('.joystick');
+  const box = await joystick.boundingBox();
+  expect(box).not.toBeNull();
+  const centerX = box!.x + box!.width / 2;
+  const centerY = box!.y + box!.height / 2;
+  const radius = Math.min(box!.width, box!.height) * 0.38;
+  const before = await readLocalPosition(page);
+  await page.mouse.move(centerX, centerY);
+  await page.mouse.down();
+  await page.mouse.move(
+    centerX + direction.x * radius,
+    centerY + direction.y * radius,
+    { steps: 5 },
+  );
+  await page.waitForTimeout(holdMs);
+  const after = await readLocalPosition(page);
+  await page.mouse.up();
+  if (coastMs > 0) await page.waitForTimeout(coastMs);
+  const coast = await readLocalPosition(page);
+  return { before, after, coast };
+}
+
 test('personalización, sala, presencia, señales y serie funcionan', async ({ browser, page }, testInfo) => {
   const suffix = `${testInfo.project.name}-${Date.now().toString(36)}`;
   const roomCode = await enterGame(page, `Maya-${suffix.slice(-8)}`, { customize: true });
-  await expect(page.getByRole('button', { name: 'Invitar a la sala' })).toBeVisible();
+  await expect(page.getByRole('button', { name: 'Invitar al paseo' })).toBeVisible();
 
   const secondContext = await browser.newContext(
     testInfo.project.name.includes('mobile')
@@ -72,8 +112,8 @@ test('personalización, sala, presencia, señales y serie funcionan', async ({ b
 
   try {
     const secondPage = await newPlayer(secondContext, `Balam-${suffix.slice(-7)}`, roomCode);
-    await expect(page.getByTestId('player-count')).toContainText('2/12');
-    await expect(secondPage.getByTestId('player-count')).toContainText('2/12');
+    await expect(page.getByTestId('player-count')).toContainText('2 rodando');
+    await expect(secondPage.getByTestId('player-count')).toContainText('2 rodando');
     await expect(page.locator('[data-remote-player]')).toHaveCount(1);
 
     await page.keyboard.press('1');
@@ -117,13 +157,15 @@ test('personalización, sala, presencia, señales y serie funcionan', async ({ b
       await expect(page.getByTestId('quick-message-menu')).toBeVisible();
       await page.getByRole('button', { name: 'Cerrar señales' }).click();
 
-      const box = await joystick.boundingBox();
-      expect(box).not.toBeNull();
-      await page.mouse.move(box!.x + box!.width / 2, box!.y + box!.height / 2);
-      await page.mouse.down();
-      await page.mouse.move(box!.x + box!.width / 2, box!.y + 12, { steps: 5 });
-      await page.waitForTimeout(550);
-      await page.mouse.up();
+      const west = await driveJoystick(page, { x: -1, y: 0 }, 100, 180);
+      expect(west.after.longitude).toBeLessThan(west.before.longitude);
+      expect(west.coast.longitude).toBeLessThan(west.after.longitude);
+      const east = await driveJoystick(page, { x: 1, y: 0 });
+      expect(east.after.longitude).toBeGreaterThan(east.before.longitude);
+      const north = await driveJoystick(page, { x: 0, y: -1 });
+      expect(north.after.latitude).toBeGreaterThan(north.before.latitude);
+      const south = await driveJoystick(page, { x: 0, y: 1 });
+      expect(south.after.latitude).toBeLessThan(south.before.latitude);
     } else {
       await page.keyboard.down('w');
       await page.waitForTimeout(550);
@@ -134,6 +176,8 @@ test('personalización, sala, presencia, señales y serie funcionan', async ({ b
       .toBeGreaterThan(0);
 
     await expect(page.getByTestId('race-panel')).toBeVisible();
+    await page.getByRole('button', { name: /Carreras/ }).click();
+    await secondPage.getByRole('button', { name: /Carreras/ }).click();
     const joinRace = page.getByTestId('race-join');
     const secondJoin = secondPage.getByTestId('race-join');
     await expect(joinRace).toBeVisible();
@@ -152,16 +196,16 @@ test('una invitación vencida conserva la salida a sala pública', async ({ page
   await resetProfile(page);
   await page.goto('/?sala=ZZZZZZZZ');
   await page.getByLabel('Apodo').fill('Visitante');
-  await page.getByRole('button', { name: 'Jugar', exact: true }).click();
+  await page.getByRole('button', { name: 'Salir a rodar', exact: true }).click();
 
-  await expect(page.getByRole('heading', { name: 'Sala no disponible' })).toBeVisible();
+  await expect(page.getByRole('heading', { name: 'Paseo no disponible' })).toBeVisible();
   await page.waitForTimeout(10_500);
-  await expect(page.getByRole('heading', { name: 'Sala no disponible' })).toBeVisible();
-  await page.getByRole('button', { name: 'Entrar a otra sala pública' }).click();
+  await expect(page.getByRole('heading', { name: 'Paseo no disponible' })).toBeVisible();
+  await page.getByRole('button', { name: /Entrar a otro paseo/ }).click();
 
   await expect
     .poll(() => new URL(page.url()).searchParams.get('sala'))
     .not.toBe('ZZZZZZZZ');
   await expect(page).toHaveURL(/[?&]sala=[A-HJ-NP-Z2-9]{8}/);
-  await expect(page.getByTestId('player-count')).toContainText('1/12');
+  await expect(page.getByTestId('player-count')).toContainText('1 rodando');
 });

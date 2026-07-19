@@ -79,6 +79,8 @@ describe('ruta relámpago race state', () => {
     expect(race.join(ana, 1_000)).toBe('joined');
     expect(race.getState()).toMatchObject({
       status: 'countdown',
+      heatCapacity: 12,
+      queuedPlayerIds: [],
       startsAt: 6_000,
       gridLocksAt: 5_000,
       roundNumber: 1,
@@ -110,23 +112,179 @@ describe('ruta relámpago race state', () => {
     expect(race.getState().participants[0]!.checkpoint).toBe(2);
   });
 
-  it('accepts twelve subscriptions and sends joins at or after cutoff to the next round', () => {
+  it('accepts a lobby of subscriptions while exposing only twelve racers per heat', () => {
     const race = manager();
-    const active = Array.from({ length: 12 }, (_, index) => player(`p${index}`));
+    const active = Array.from({ length: 32 }, (_, index) => player(`p${index}`));
     for (const entry of active) expect(race.join(entry, 0)).toBe('joined');
     expect(race.join(player('overflow'), 0)).toBe('full');
     expect(race.getState().participants).toHaveLength(12);
+    expect(race.getState().queuedPlayerIds).toEqual(
+      Array.from({ length: 20 }, (_, index) => `p${index + 12}`),
+    );
+    expect(race.getState().subscribedPlayerIds).toHaveLength(32);
 
-    const cutoffRace = manager({ maxParticipants: 3 });
+    const cutoffRace = manager({ heatCapacity: 3, maxSubscribers: 6 });
     expect(cutoffRace.join(player('early'), 0)).toBe('joined');
     expect(cutoffRace.join(player('before'), 3_999)).toBe('joined');
     expect(cutoffRace.join(player('at-cutoff'), 4_000)).toBe('joined');
     expect(cutoffRace.getState().participants).toEqual(
       expect.arrayContaining([
         expect.objectContaining({ playerId: 'before', status: 'ready' }),
-        expect.objectContaining({ playerId: 'at-cutoff', status: 'queued' }),
       ]),
     );
+    expect(cutoffRace.getState().queuedPlayerIds).toEqual(['at-cutoff']);
+  });
+
+  it('gives waiting drivers priority and moves previous racers behind them', () => {
+    const race = manager({
+      heatCapacity: 12,
+      maxSubscribers: 32,
+      timing: { countdownMs: 100, timeLimitMs: 100, resultsMs: 100 },
+      gridLockLeadMs: 20,
+    });
+    const players = new Map(
+      Array.from({ length: 20 }, (_, index) => {
+        const entry = player(`p${index}`);
+        return [entry.playerId, entry] as const;
+      }),
+    );
+    for (const entry of players.values()) race.join(entry, 0);
+    expect(race.getState().participants.map(({ playerId }) => playerId)).toEqual(
+      Array.from({ length: 12 }, (_, index) => `p${index}`),
+    );
+    expect(race.getState().queuedPlayerIds).toEqual(
+      Array.from({ length: 8 }, (_, index) => `p${index + 12}`),
+    );
+
+    race.advance(80, players);
+    race.advance(100, players);
+    race.advance(200, players);
+    expect(race.getState().status).toBe('results');
+    race.advance(300, players);
+
+    const next = race.getState();
+    expect(next.status).toBe('countdown');
+    expect(next.participants.slice(0, 8).map(({ playerId }) => playerId)).toEqual(
+      Array.from({ length: 8 }, (_, index) => `p${index + 12}`),
+    );
+    expect(next.queuedPlayerIds).toHaveLength(8);
+    expect(new Set(next.queuedPlayerIds)).toEqual(
+      new Set(next.subscribedPlayerIds.filter(
+        (playerId) => !next.participants.some((participant) => participant.playerId === playerId),
+      )),
+    );
+  });
+
+  it('removes drivers from the persistent playlist and backfills before cutoff', () => {
+    const race = manager({ heatCapacity: 2, maxSubscribers: 4 });
+    for (let index = 0; index < 4; index += 1) race.join(player(`p${index}`), 0);
+    expect(race.getState().queuedPlayerIds).toEqual(['p2', 'p3']);
+
+    expect(race.leave('p0', 1_000)).toBe(true);
+    expect(race.getState().participants.map(({ playerId }) => playerId)).toEqual([
+      'p1',
+      'p2',
+    ]);
+    expect(race.getState().queuedPlayerIds).toEqual(['p3']);
+    expect(race.getState().subscribedPlayerIds).not.toContain('p0');
+
+    expect(race.leave('p3', 2_000)).toBe(true);
+    expect(race.getState().queuedPlayerIds).toEqual([]);
+    expect(race.getState().subscribedPlayerIds).toEqual(['p1', 'p2']);
+  });
+
+  it('restores a queued subscriber into an open grid slot before accepting a newcomer', () => {
+    const race = manager({
+      heatCapacity: 2,
+      maxSubscribers: 3,
+      timing: { countdownMs: 100, timeLimitMs: 100, resultsMs: 100 },
+      gridLockLeadMs: 20,
+    });
+    const p0 = player('p0');
+    const p1 = player('p1');
+    race.join(p0, 0);
+    race.join(p1, 80);
+    expect(race.getState().queuedPlayerIds).toEqual(['p1']);
+
+    race.advance(80, new Map([['p0', p0]]));
+    race.advance(100, new Map([['p0', p0]]));
+    race.advance(200, new Map([['p0', p0]]));
+    race.advance(300, new Map([['p0', p0]]));
+    expect(race.getState()).toMatchObject({
+      status: 'countdown',
+      participants: [expect.objectContaining({ playerId: 'p0' })],
+      queuedPlayerIds: ['p1'],
+    });
+
+    expect(race.onPlayerAvailable(p1, 320)).toBe(true);
+    expect(race.join(player('p2'), 330)).toBe('joined');
+    expect(race.getState().participants.map(({ playerId }) => playerId)).toEqual([
+      'p0',
+      'p1',
+    ]);
+    expect(race.getState().queuedPlayerIds).toEqual(['p2']);
+  });
+
+  it('keeps a reserved driver in the same heat when disconnection crosses the start', () => {
+    const race = manager({
+      timing: { countdownMs: 100, timeLimitMs: 100, resultsMs: 100 },
+      gridLockLeadMs: 20,
+    });
+    const ana = player('ana');
+    race.join(ana, 0);
+    race.advance(80, new Map([['ana', ana]]));
+    race.advance(100, new Map(), new Set(['ana']));
+
+    expect(race.getState()).toMatchObject({
+      status: 'running',
+      participants: [
+        expect.objectContaining({
+          playerId: 'ana',
+          status: 'racing',
+          checkpoint: 1,
+        }),
+      ],
+      queuedPlayerIds: [],
+    });
+    expect(race.onPlayerAvailable(ana, 120)).toBe(false);
+    expect(race.getState().participants[0]!.playerId).toBe('ana');
+
+    race.removePlayer('ana', 150);
+    expect(race.getState()).toMatchObject({
+      status: 'results',
+      participants: [expect.objectContaining({ playerId: 'ana', status: 'dnf' })],
+      subscribedPlayerIds: [],
+    });
+  });
+
+  it('leaves a stable grid hole when a driver exits after cutoff', () => {
+    const race = manager({ heatCapacity: 3, maxSubscribers: 3 });
+    const players = new Map(
+      Array.from({ length: 3 }, (_, index) => {
+        const entry = player(`p${index}`);
+        return [entry.playerId, entry] as const;
+      }),
+    );
+    for (const entry of players.values()) race.join(entry, 0);
+    race.advance(4_000, players);
+    const locked = race.getState().participants.map((participant) => ({
+      playerId: participant.playerId,
+      gridPosition: participant.gridPosition,
+    }));
+    const leaving = locked[1]!.playerId;
+
+    expect(race.leave(leaving, 4_500)).toBe(true);
+    const remaining = race.getState().participants.map((participant) => ({
+      playerId: participant.playerId,
+      gridPosition: participant.gridPosition,
+    }));
+    expect(remaining).toEqual(locked.filter(({ playerId }) => playerId !== leaving));
+
+    expect(race.join(player('newcomer'), 4_600)).toBe('joined');
+    expect(race.getState().participants).toEqual(
+      expect.not.arrayContaining([expect.objectContaining({ playerId: 'newcomer' })]),
+    );
+    expect(race.getState().queuedPlayerIds).toEqual(['newcomer']);
   });
 
   it('keeps subscriptions, rotates routes and randomizes the next grid', () => {

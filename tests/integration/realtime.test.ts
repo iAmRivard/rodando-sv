@@ -40,7 +40,7 @@ async function startServer(
   resumeTtlMs = 500,
   random: () => number = () => 0,
   raceStart?: [number, number],
-  roomCapacity = Math.min(maxPlayers, 12),
+  lobbyCapacity = Math.min(maxPlayers, 32),
   roomCodeFactory?: () => string,
 ): Promise<{ service: RealtimeServer; url: string }> {
   const firstSpawn = SPAWN_POINTS[0]!;
@@ -55,7 +55,7 @@ async function startServer(
   const service = createRealtimeServer({
     config: {
       maxPlayers,
-      roomCapacity,
+      lobbyCapacity,
       snapshotHz: 20,
       resumeTtlMs,
       logLevel: 'silent',
@@ -441,6 +441,77 @@ describe('realtime world', () => {
     expect((await running).participants[0]).toMatchObject({ status: 'racing' });
   });
 
+  it('resumes the same heat when a reserved disconnection crosses the start', async () => {
+    const { url } = await startServer(2, 10_000, null, 800);
+    const socket = await connect(url);
+    const joined = await join(socket, ana);
+    const gridCorrection = waitForCorrection(socket);
+    socket.emit('race:join');
+    await gridCorrection;
+    socket.disconnect();
+
+    await new Promise<void>((resolve) => setTimeout(resolve, 300));
+    const resumedSocket = await connect(url);
+    const resumed = await join(resumedSocket, {
+      ...ana,
+      resumeToken: joined.resumeToken,
+    });
+    expect(resumed).toMatchObject({ resumed: true, selfId: joined.selfId });
+    expect(resumed.race).toMatchObject({
+      status: 'running',
+      participants: [
+        expect.objectContaining({
+          playerId: joined.selfId,
+          status: 'racing',
+        }),
+      ],
+      queuedPlayerIds: [],
+    });
+  });
+
+  it('does not renumber or recorrect the remaining grid after a post-cutoff leave', async () => {
+    const { url } = await startServer(2);
+    const first = await connect(url);
+    const second = await connect(url);
+    const joinedFirst = await join(first, ana);
+    const joinedSecond = await join(second, beto);
+    const countdown = waitForRace(
+      second,
+      (state) => state.status === 'countdown' && state.participants.length === 2,
+    );
+    first.emit('race:join');
+    second.emit('race:join');
+    await countdown;
+    const lockedState = await waitForRace(
+      second,
+      (state) =>
+        state.status === 'countdown' &&
+        state.gridLocksAt !== null &&
+        Date.now() >= state.gridLocksAt,
+    );
+    const originalGridPosition = lockedState.participants.find(
+      (participant) => participant.playerId === joinedSecond.selfId,
+    )!.gridPosition;
+
+    let correctionsAfterCutoff = 0;
+    second.on('player:correction', () => {
+      correctionsAfterCutoff += 1;
+    });
+    const afterLeave = waitForRace(
+      second,
+      (state) =>
+        !state.subscribedPlayerIds.includes(joinedFirst.selfId) &&
+        state.participants.some((participant) => participant.playerId === joinedSecond.selfId),
+    );
+    first.emit('race:leave');
+    const stable = await afterLeave;
+    expect(
+      stable.participants.find((participant) => participant.playerId === joinedSecond.selfId)
+        ?.gridPosition,
+    ).toBe(originalGridPosition);
+    expect(correctionsAfterCutoff).toBe(0);
+  });
+
   it('fills twelve-player public rooms, honors invite codes and isolates snapshots', async () => {
     const roomCodes = ['ABCDEFGH', 'BCDEFGHJ'];
     const { url } = await startServer(
@@ -511,6 +582,80 @@ describe('realtime world', () => {
     expect(targetRoom.players.some((entry) => entry.playerId === transferred.selfId)).toBe(true);
   });
 
+  it('keeps thirty-two players in one public paseo', async () => {
+    const { url } = await startServer(32);
+    const joined: WorldJoined[] = [];
+    for (let index = 0; index < 32; index += 1) {
+      const socket = await connect(url);
+      joined.push(
+        await join(socket, {
+          nickname: `P${index}`,
+          body: 'torogoz',
+          color: 'cielo',
+        }),
+      );
+    }
+
+    expect(new Set(joined.map((entry) => entry.roomCode)).size).toBe(1);
+    expect(joined.every((entry) => entry.roomCapacity === 32)).toBe(true);
+    expect(joined.at(-1)!.players).toHaveLength(32);
+  });
+
+  it('runs twelve-player heats, prioritizes eight waiting drivers and keeps queue on resume', async () => {
+    const { url } = await startServer(20);
+    const sockets: TestClient[] = [];
+    const joined: WorldJoined[] = [];
+    for (let index = 0; index < 20; index += 1) {
+      const socket = await connect(url);
+      sockets.push(socket);
+      joined.push(
+        await join(socket, {
+          nickname: `P${index}`,
+          body: 'torogoz',
+          color: 'cielo',
+        }),
+      );
+    }
+
+    const firstHeat = waitForRace(
+      sockets[0]!,
+      (state) =>
+        state.status === 'countdown' &&
+        state.subscribedPlayerIds.length === 20 &&
+        state.participants.length === 12,
+    );
+    const secondHeat = waitForRace(
+      sockets[0]!,
+      (state) => state.status === 'countdown' && state.roundNumber === 2,
+    );
+    for (const socket of sockets) socket.emit('race:join');
+    const initial = await firstHeat;
+    const waitingIds = [...initial.queuedPlayerIds];
+    expect(initial.heatCapacity).toBe(12);
+    expect(waitingIds).toHaveLength(8);
+
+    const resumedIndex = joined.findIndex((entry) => entry.selfId === waitingIds[0]);
+    sockets[resumedIndex]!.disconnect();
+    const resumedSocket = await connect(url);
+    const resumed = await join(resumedSocket, {
+      nickname: `P${resumedIndex}`,
+      body: 'torogoz',
+      color: 'cielo',
+      resumeToken: joined[resumedIndex]!.resumeToken,
+    });
+    expect(resumed).toMatchObject({
+      resumed: true,
+      selfId: joined[resumedIndex]!.selfId,
+    });
+    expect(resumed.race.queuedPlayerIds).toContain(joined[resumedIndex]!.selfId);
+
+    const next = await secondHeat;
+    expect(next.participants.slice(0, 8).map((entry) => entry.playerId)).toEqual(
+      waitingIds,
+    );
+    expect(next.queuedPlayerIds).toHaveLength(8);
+  });
+
   it('scopes social signals by room, enforces cooldowns and aggregates client metrics', async () => {
     const roomCodes = ['ABCDEFGH', 'BCDEFGHJ'];
     const { url } = await startServer(
@@ -568,6 +713,21 @@ describe('realtime world', () => {
       device: 'mobile',
     });
     first.emit('client:metric', { name: 'invite-shared', device: 'mobile' });
+    first.emit('client:metric', {
+      name: 'session-depth',
+      milestone: '2m',
+      device: 'mobile',
+    });
+    first.emit('client:metric', {
+      name: 'session-depth',
+      milestone: '5m',
+      device: 'mobile',
+    });
+    first.emit('client:metric', {
+      name: 'session-depth',
+      milestone: '2m',
+      device: 'mobile',
+    });
     await new Promise<void>((resolve) => setTimeout(resolve, 30));
 
     const health = (await (await fetch(`${url}/healthz`)).json()) as {
@@ -581,6 +741,16 @@ describe('realtime world', () => {
       expect.arrayContaining([
         expect.objectContaining({ name: 'map-ready', count: 1 }),
         expect.objectContaining({ name: 'invite-shared', count: 1 }),
+        expect.objectContaining({
+          name: 'session-depth',
+          milestone: '2m',
+          count: 1,
+        }),
+        expect.objectContaining({
+          name: 'session-depth',
+          milestone: '5m',
+          count: 1,
+        }),
       ]),
     );
     expect(thirdSignals).toBe(0);

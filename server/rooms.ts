@@ -1,5 +1,5 @@
 import { randomBytes } from 'node:crypto';
-import { ROOM_CAPACITY } from '../shared/world.js';
+import { LOBBY_CAPACITY } from '../shared/world.js';
 import { RaceManager, type RaceManagerOptions } from './race.js';
 
 const ROOM_CODE_ALPHABET = '23456789ABCDEFGHJKLMNPQRSTUVWXYZ';
@@ -51,7 +51,7 @@ export class RoomDirectory {
     private readonly worldId: string,
     options: RoomDirectoryOptions = {},
   ) {
-    this.capacity = Math.max(1, options.capacity ?? ROOM_CAPACITY);
+    this.capacity = Math.max(1, options.capacity ?? LOBBY_CAPACITY);
     this.codeFactory = options.codeFactory ?? createRoomCode;
     this.raceOptions = options.race ?? {};
     this.now = options.now ?? Date.now;

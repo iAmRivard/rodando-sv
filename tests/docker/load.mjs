@@ -6,7 +6,7 @@ const clientCount = Number(process.env.LOAD_CLIENTS ?? 32);
 const durationMs = Number(process.env.LOAD_DURATION_MS ?? 5_000);
 const timeoutMs = Number(process.env.LOAD_TIMEOUT_MS ?? 15_000);
 const drainTimeoutMs = Number(process.env.LOAD_DRAIN_TIMEOUT_MS ?? 5_000);
-const expectedRoomCapacity = Number(process.env.EXPECTED_ROOM_CAPACITY ?? 12);
+const expectedRoomCapacity = Number(process.env.EXPECTED_LOBBY_CAPACITY ?? 32);
 const localHosts = new Set(['127.0.0.1', 'localhost', '::1']);
 
 assert.ok(['http:', 'https:'].includes(loadUrl.protocol), 'LOAD_URL must use HTTP or HTTPS.');
@@ -157,6 +157,9 @@ try {
       `${roomCode} assigned ${members.length} load clients above capacity ${expectedRoomCapacity}.`,
     );
   }
+  if (clientCount <= expectedRoomCapacity) {
+    assert.equal(rooms.size, 1, `${clientCount} clients must share one public ride.`);
+  }
 
   const movementInterval = setInterval(() => {
     const clientTime = Date.now();
@@ -188,7 +191,7 @@ try {
     .sort((left, right) => right - left)
     .join('/');
   process.stdout.write(
-    `Load smoke passed: ${clientCount} clients, ${rooms.size} rooms (${distribution}), ${durationMs} ms.\n`,
+    `Load smoke passed: ${clientCount} clients, ${rooms.size} public rides (${distribution}), ${durationMs} ms.\n`,
   );
 } finally {
   for (const record of records) record.socket.disconnect();

@@ -1,3 +1,5 @@
+import { MAX_PLAYER_SPEED_MPS } from '../../shared/world';
+
 type SoundName = 'engine' | 'brake' | 'countdown' | 'finish' | 'horn' | 'checkpoint';
 
 const SOURCES: Record<SoundName, string> = {
@@ -47,7 +49,7 @@ export class GameAudio {
       if (!engine.paused) engine.pause();
       return;
     }
-    const amount = Math.min(Math.abs(speed) / 26, 1);
+    const amount = Math.min(Math.abs(speed) / MAX_PLAYER_SPEED_MPS, 1);
     engine.volume = 0.05 + amount * 0.16;
     engine.playbackRate = 0.72 + amount * 0.62;
     if (Math.abs(speed) > 0.35 && engine.paused) void engine.play().catch(() => undefined);
