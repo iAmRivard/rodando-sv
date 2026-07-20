@@ -1,5 +1,6 @@
 import { randomBytes } from 'node:crypto';
 import { LOBBY_CAPACITY } from '../shared/world.js';
+import { FreeRoamManager, type FreeRoamManagerOptions } from './free-roam.js';
 import { RaceManager, type RaceManagerOptions } from './race.js';
 
 const ROOM_CODE_ALPHABET = '23456789ABCDEFGHJKLMNPQRSTUVWXYZ';
@@ -13,6 +14,7 @@ export interface RoomRuntime {
   activePlayerIds: Set<string>;
   reservedPlayerIds: Set<string>;
   race: RaceManager;
+  freeRoam: FreeRoamManager;
 }
 
 export type RoomResolution =
@@ -24,6 +26,7 @@ export interface RoomDirectoryOptions {
   capacity?: number;
   codeFactory?: () => string;
   race?: RaceManagerOptions;
+  freeRoam?: FreeRoamManagerOptions;
   now?: () => number;
 }
 
@@ -45,6 +48,7 @@ export class RoomDirectory {
   private readonly roomsByCode = new Map<string, RoomRuntime>();
   private readonly codeFactory: () => string;
   private readonly raceOptions: RaceManagerOptions;
+  private readonly freeRoamOptions: FreeRoamManagerOptions;
   private readonly now: () => number;
 
   constructor(
@@ -54,6 +58,7 @@ export class RoomDirectory {
     this.capacity = Math.max(1, options.capacity ?? LOBBY_CAPACITY);
     this.codeFactory = options.codeFactory ?? createRoomCode;
     this.raceOptions = options.race ?? {};
+    this.freeRoamOptions = options.freeRoam ?? { enabled: false };
     this.now = options.now ?? Date.now;
   }
 
@@ -126,6 +131,7 @@ export class RoomDirectory {
       activePlayerIds: new Set(),
       reservedPlayerIds: new Set(),
       race: new RaceManager(this.raceOptions),
+      freeRoam: new FreeRoamManager(this.freeRoamOptions),
     };
     this.roomsByCode.set(code, room);
     return room;

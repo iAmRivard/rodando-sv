@@ -2,6 +2,10 @@ import { randomBytes, randomUUID } from 'node:crypto';
 import type { Server, Socket } from 'socket.io';
 import type {
   ClientToServerEvents,
+  FreeRoamAward,
+  FreeRoamDelta,
+  FreeRoamPickup,
+  FreeRoamStanding,
   JoinProfile,
   PlayerCorrection,
   PlayerSnapshot,
@@ -22,6 +26,11 @@ import {
 } from '../shared/world.js';
 import type { ServerConfig } from './config.js';
 import type { Logger } from './logger.js';
+import {
+  FREE_ROAM_DELTA_INTERVAL_MS,
+  type FreeRoamHuman,
+  type FreeRoamManagerOptions,
+} from './free-roam.js';
 import {
   GUIDE_ADJUSTMENT_INTERVAL_MS,
   GUIDE_GLOBAL_LIMIT,
@@ -75,6 +84,7 @@ interface ActivePlayer {
   entryOccupancy: EntryOccupancyBucket;
   device: SessionDevice | null;
   maximumObservedSpeedMps: number;
+  hasFreeRoamCollected: boolean;
 }
 
 interface DetachedSession {
@@ -93,7 +103,15 @@ interface DetachedSession {
   entryOccupancy: EntryOccupancyBucket;
   device: SessionDevice | null;
   maximumObservedSpeedMps: number;
+  hasFreeRoamCollected: boolean;
   expiresAt: number;
+}
+
+interface PendingFreeRoamDelta {
+  revision: number;
+  serverTime: number;
+  standings: FreeRoamStanding[];
+  pickupOperations: Map<string, FreeRoamPickup | null>;
 }
 
 export interface GameWorldOptions {
@@ -110,6 +128,7 @@ export interface GameWorldOptions {
   guideAdjustmentIntervalMs?: number;
   guideMovementIntervalMs?: number;
   guideLimit?: number;
+  freeRoam?: Omit<FreeRoamManagerOptions, 'enabled'>;
 }
 
 export interface WorldHealth {
@@ -126,6 +145,11 @@ export interface WorldHealth {
     active: number;
     limit: number;
   };
+  freeRoam: {
+    enabled: boolean;
+    rooms: number;
+    pickups: number;
+  };
   occupancy: {
     minimum: number;
     maximum: number;
@@ -135,6 +159,9 @@ export interface WorldHealth {
     activity: ReturnType<AnonymousMetrics['getActivity']>;
     client: ReturnType<AnonymousMetrics['getClientAggregates']>;
     sessionMaximumSpeed: ReturnType<AnonymousMetrics['getSessionSpeedAggregates']>;
+    freeRoamBestStreak: ReturnType<
+      AnonymousMetrics['getFreeRoamBestStreakAggregates']
+    >;
   };
   rssBytes: number;
   tickLagMs: number;
@@ -178,6 +205,8 @@ export class GameWorld {
   private readonly metricsIntervalMs: number;
   private readonly metrics: AnonymousMetrics;
   private readonly guideManagers = new Map<string, GuideManager>();
+  private readonly pendingFreeRoamDeltas = new Map<string, PendingFreeRoamDelta>();
+  private readonly lastFreeRoamDeltaAt = new Map<string, number>();
   private readonly guideRoutes: readonly GuideRoute[];
   private readonly guideAdjustmentIntervalMs: number;
   private readonly guideMovementIntervalMs: number;
@@ -232,6 +261,12 @@ export class GameWorld {
             RACE_HEAT_CAPACITY,
         ),
         random: options.race?.random ?? this.random,
+      },
+      freeRoam: {
+        ...options.freeRoam,
+        enabled: config.freeRoamCollectiblesEnabled,
+        now: this.now,
+        random: options.freeRoam?.random ?? this.random,
       },
       now: this.now,
     });
@@ -314,6 +349,19 @@ export class GameWorld {
         if (after.status === 'countdown') this.applyRaceGrid(room, now);
         this.broadcastRaceState(room);
       }
+      const freeRoamTick = room.freeRoam.tick(this.freeRoamHumans(room), now);
+      if (freeRoamTick) {
+        this.metrics.recordActivity(
+          'freeRoamSpawned',
+          freeRoamTick.spawnedPickupCount,
+        );
+        this.metrics.recordActivity(
+          'freeRoamExpired',
+          freeRoamTick.expiredPickupCount,
+        );
+        this.queueFreeRoamDelta(room, freeRoamTick.delta);
+      }
+      this.flushFreeRoamDelta(room, now);
       this.io.to(room.socketRoom).emit('world:snapshot', {
         serverTime: now,
         players: this.getNetworkSnapshots(room, now),
@@ -353,6 +401,14 @@ export class GameWorld {
         active: this.activeGuideCount(),
         limit: this.guideLimit,
       },
+      freeRoam: {
+        enabled: this.config.freeRoamCollectiblesEnabled,
+        rooms: this.config.freeRoamCollectiblesEnabled ? this.rooms.size : 0,
+        pickups: this.rooms.rooms.reduce(
+          (sum, room) => sum + room.freeRoam.pickupCount,
+          0,
+        ),
+      },
       occupancy: {
         minimum: operational.occupancyMinimum,
         maximum: operational.occupancyMaximum,
@@ -362,6 +418,7 @@ export class GameWorld {
         activity: this.metrics.getActivity(),
         client: this.metrics.getClientAggregates(),
         sessionMaximumSpeed: this.metrics.getSessionSpeedAggregates(),
+        freeRoamBestStreak: this.metrics.getFreeRoamBestStreakAggregates(),
       },
       rssBytes: process.memoryUsage().rss,
       tickLagMs: Math.round(this.lastTickLagMs),
@@ -488,6 +545,7 @@ export class GameWorld {
       entryOccupancy: entryOccupancyBucket(room.activePlayerIds.size + 1),
       device: null,
       maximumObservedSpeedMps: 0,
+      hasFreeRoamCollected: false,
     };
     this.activate(socket, active, room, false);
   }
@@ -504,6 +562,15 @@ export class GameWorld {
     this.socketPlayers.set(socket.id, player.playerId);
     this.rooms.activate(room, player.playerId);
     void socket.join(room.socketRoom);
+
+    const freeRoamRegistration = room.freeRoam.registerPlayer(
+      player.playerId,
+      player.snapshot.nickname,
+      now,
+    );
+    if (freeRoamRegistration) {
+      this.queueFreeRoamDelta(room, freeRoamRegistration);
+    }
 
     const before = room.race.getState();
     if (room.race.onPlayerAvailable(player.snapshot, now)) {
@@ -530,9 +597,13 @@ export class GameWorld {
         : { ...player.spawn },
       players: this.getNetworkSnapshots(room, now),
       race: room.race.getState(),
+      freeRoam: room.freeRoam.getState(player.playerId, now),
     };
     socket.emit('world:joined', joined);
     this.metrics.recordActivity(resumed ? 'resumes' : 'joins');
+    if (!resumed && this.config.freeRoamCollectiblesEnabled) {
+      this.metrics.recordActivity('freeRoamSessions');
+    }
   }
 
   private handlePlayerState(socket: GameSocket, rawState: unknown): void {
@@ -587,6 +658,18 @@ export class GameWorld {
       this.observeRaceTransition(before, room.race.getState());
       this.broadcastRaceState(room);
     }
+    const freeRoamCapture = room.freeRoam.captureFirst(
+      player.playerId,
+      previousCoordinate,
+      [player.snapshot.longitude, player.snapshot.latitude],
+      !room.race.isSubscribed(player.playerId),
+      now,
+    );
+    if (freeRoamCapture) {
+      this.queueFreeRoamDelta(room, freeRoamCapture.delta);
+      socket.emit('free-roam:award', freeRoamCapture.award);
+      this.recordFreeRoamAward(player, freeRoamCapture.award);
+    }
   }
 
   private handleRaceJoin(socket: GameSocket): void {
@@ -603,6 +686,8 @@ export class GameWorld {
     }
     if (result === 'joined') {
       this.metrics.recordActivity('playlistJoined');
+      const freeRoamDelta = room.freeRoam.closeStreak(player.playerId, now);
+      if (freeRoamDelta) this.queueFreeRoamDelta(room, freeRoamDelta);
       const after = room.race.getState();
       this.observeRaceTransition(before, after);
       if (this.shouldApplyGridAfterEvent(after, now)) this.applyRaceGrid(room, now);
@@ -716,6 +801,7 @@ export class GameWorld {
       entryOccupancy: player.entryOccupancy,
       device: player.device,
       maximumObservedSpeedMps: player.maximumObservedSpeedMps,
+      hasFreeRoamCollected: player.hasFreeRoamCollected,
       expiresAt,
     });
     this.rooms.detach(room, playerId);
@@ -741,6 +827,11 @@ export class GameWorld {
     }
     const room = this.rooms.get(session.roomCode);
     if (!room) return;
+    const freeRoamBestStreak = room.freeRoam.getPlayerBestStreak(session.playerId);
+    if (freeRoamBestStreak !== null) {
+      this.metrics.recordFreeRoamBestStreak(freeRoamBestStreak);
+    }
+    const freeRoamDelta = room.freeRoam.removePlayer(session.playerId, now);
     const version = room.race.version;
     const before = room.race.getState();
     room.race.removePlayer(session.playerId, now);
@@ -749,9 +840,11 @@ export class GameWorld {
     this.rooms.release(room, session.playerId);
     if (!this.rooms.get(room.code)) {
       this.disposeGuideManager(room.code);
+      this.disposeFreeRoamRoom(room.code);
       return;
     }
     if (this.rooms.get(room.code)) {
+      if (freeRoamDelta) this.queueFreeRoamDelta(room, freeRoamDelta);
       if (this.shouldApplyGridAfterEvent(after, now)) this.applyRaceGrid(room, now);
       if (room.race.version !== version) this.broadcastRaceState(room);
     }
@@ -774,6 +867,20 @@ export class GameWorld {
         .filter((player): player is ActivePlayer => player !== undefined)
         .map((player) => [player.playerId, cloneSnapshot(player.snapshot)]),
     );
+  }
+
+  private freeRoamHumans(room: RoomRuntime): FreeRoamHuman[] {
+    return [...room.activePlayerIds]
+      .map((playerId) => this.activePlayers.get(playerId))
+      .filter((player): player is ActivePlayer => player !== undefined)
+      .map((player) => ({
+        playerId: player.playerId,
+        actorType: 'human',
+        nickname: player.snapshot.nickname,
+        longitude: player.snapshot.longitude,
+        latitude: player.snapshot.latitude,
+        subscribedToPlaylist: room.race.isSubscribed(player.playerId),
+      }));
   }
 
   private getHumanSnapshots(room: RoomRuntime, serverTime: number): PlayerSnapshot[] {
@@ -865,6 +972,12 @@ export class GameWorld {
       if (this.rooms.get(roomCode)) continue;
       this.disposeGuideManager(roomCode);
     }
+    for (const roomCode of this.pendingFreeRoamDeltas.keys()) {
+      if (!this.rooms.get(roomCode)) this.disposeFreeRoamRoom(roomCode);
+    }
+    for (const roomCode of this.lastFreeRoamDeltaAt.keys()) {
+      if (!this.rooms.get(roomCode)) this.disposeFreeRoamRoom(roomCode);
+    }
   }
 
   private disposeGuideManager(roomCode: string): void {
@@ -872,6 +985,11 @@ export class GameWorld {
     if (!manager) return;
     for (const _removedId of manager.clear()) this.metrics.recordActivity('guideRemoved');
     this.guideManagers.delete(roomCode);
+  }
+
+  private disposeFreeRoamRoom(roomCode: string): void {
+    this.pendingFreeRoamDeltas.delete(roomCode);
+    this.lastFreeRoamDeltaAt.delete(roomCode);
   }
 
   private emitError(
@@ -896,6 +1014,69 @@ export class GameWorld {
 
   private broadcastRaceState(room: RoomRuntime): void {
     this.io.to(room.socketRoom).emit('race:state', room.race.getState());
+  }
+
+  private queueFreeRoamDelta(room: RoomRuntime, delta: FreeRoamDelta): void {
+    const existing = this.pendingFreeRoamDeltas.get(room.code);
+    if (existing && delta.revision < existing.revision) return;
+    const pending: PendingFreeRoamDelta = existing ?? {
+      revision: delta.revision,
+      serverTime: delta.serverTime,
+      standings: [],
+      pickupOperations: new Map(),
+    };
+    for (const pickupId of delta.removedPickupIds) {
+      pending.pickupOperations.delete(pickupId);
+      pending.pickupOperations.set(pickupId, null);
+    }
+    for (const pickup of delta.upsertedPickups) {
+      pending.pickupOperations.delete(pickup.pickupId);
+      pending.pickupOperations.set(pickup.pickupId, { ...pickup });
+    }
+    pending.revision = delta.revision;
+    pending.serverTime = delta.serverTime;
+    pending.standings = delta.standings.map((standing) => ({ ...standing }));
+    this.pendingFreeRoamDeltas.set(room.code, pending);
+  }
+
+  private flushFreeRoamDelta(room: RoomRuntime, now: number): void {
+    const pending = this.pendingFreeRoamDeltas.get(room.code);
+    if (!pending) return;
+    const lastSentAt = this.lastFreeRoamDeltaAt.get(room.code);
+    if (
+      lastSentAt !== undefined &&
+      now - lastSentAt < FREE_ROAM_DELTA_INTERVAL_MS
+    ) {
+      return;
+    }
+    const upsertedPickups: FreeRoamPickup[] = [];
+    const removedPickupIds: string[] = [];
+    for (const [pickupId, operation] of pending.pickupOperations) {
+      if (operation) upsertedPickups.push({ ...operation });
+      else removedPickupIds.push(pickupId);
+    }
+    this.io.to(room.socketRoom).emit('free-roam:delta', {
+      revision: pending.revision,
+      serverTime: pending.serverTime,
+      upsertedPickups,
+      removedPickupIds,
+      standings: pending.standings.map((standing) => ({ ...standing })),
+    });
+    this.pendingFreeRoamDeltas.delete(room.code);
+    this.lastFreeRoamDeltaAt.set(room.code, now);
+  }
+
+  private recordFreeRoamAward(player: ActivePlayer, award: FreeRoamAward): void {
+    this.metrics.recordActivity(
+      award.kind === 'rare' ? 'freeRoamRareCollected' : 'freeRoamCommonCollected',
+    );
+    if (!player.hasFreeRoamCollected) {
+      player.hasFreeRoamCollected = true;
+      this.metrics.recordActivity('freeRoamFirstCollects');
+    }
+    if (award.milestone) {
+      this.metrics.recordActivity(`freeRoamStreak${award.milestone}`);
+    }
   }
 
   private shouldApplyGridAfterEvent(state: RaceState, now: number): boolean {

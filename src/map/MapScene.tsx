@@ -4,7 +4,14 @@ import type {
   Map as MapLibreMap,
   Marker as MapLibreMarker,
 } from 'maplibre-gl';
-import type { JoinProfile, RaceGate, RaceState, SocialSignal } from '../../shared/contracts';
+import type {
+  FreeRoamAuraTier,
+  FreeRoamState,
+  JoinProfile,
+  RaceGate,
+  RaceState,
+  SocialSignal,
+} from '../../shared/contracts';
 import { distanceMeters, moveCoordinate } from '../../shared/geo';
 import { MAP_BOUNDS, MAX_PLAYER_SPEED_MPS } from '../../shared/world';
 import type { GhostPlayback } from '../game/ghost';
@@ -39,6 +46,8 @@ interface MapSceneProps {
   selfIdRef: MutableRefObject<string | null>;
   socialSignalsRef: MutableRefObject<Map<string, SocialSignal>>;
   ghostPlaybackRef: MutableRefObject<GhostPlayback>;
+  freeRoamRef: MutableRefObject<FreeRoamState | null>;
+  freeRoamVisible: boolean;
   recenterToken: number;
   onReady: () => void;
   onError: () => void;
@@ -51,6 +60,7 @@ interface RenderedMarker {
   car: HTMLDivElement;
   bubble: HTMLSpanElement;
   signalId: string | null;
+  auraTier?: FreeRoamAuraTier;
 }
 
 type MarkerKind = 'local' | 'remote' | 'guide' | 'ghost';
@@ -132,6 +142,31 @@ function gatesGeoJson(gates: RaceGate[]) {
   };
 }
 
+function pickupsGeoJson(state: FreeRoamState | null) {
+  return {
+    type: 'FeatureCollection' as const,
+    features: (state?.enabled ? state.pickups : []).map((pickup) => ({
+      type: 'Feature' as const,
+      properties: {
+        id: pickup.pickupId,
+        kind: pickup.kind,
+        value: pickup.value,
+      },
+      geometry: {
+        type: 'Point' as const,
+        coordinates: [pickup.longitude, pickup.latitude],
+      },
+    })),
+  };
+}
+
+function setAuraTier(marker: RenderedMarker, tier: FreeRoamAuraTier): void {
+  if (marker.auraTier === tier) return;
+  marker.auraTier = tier;
+  marker.root.classList.toggle('has-streak-aura', tier > 0);
+  marker.root.dataset.auraTier = String(tier);
+}
+
 function updateBubble(rendered: RenderedMarker, signal: SocialSignal | undefined, serverNow: number): void {
   if (!signal || signal.expiresAt <= serverNow) {
     rendered.bubble.hidden = true;
@@ -155,6 +190,8 @@ export function MapScene({
   selfIdRef,
   socialSignalsRef,
   ghostPlaybackRef,
+  freeRoamRef,
+  freeRoamVisible,
   recenterToken,
   onReady,
   onError,
@@ -169,6 +206,8 @@ export function MapScene({
   ]);
   const raceRef = useRef(race);
   raceRef.current = race;
+  const freeRoamVisibleRef = useRef(freeRoamVisible);
+  freeRoamVisibleRef.current = freeRoamVisible;
 
   useEffect(() => {
     followingRef.current = true;
@@ -192,6 +231,9 @@ export function MapScene({
     let localMarker: RenderedMarker | null = null;
     let ghostMarker: RenderedMarker | null = null;
     let appliedRouteId = '';
+    let appliedFreeRoamState: FreeRoamState | null = null;
+    let pickupsVisible = false;
+    let auraByPlayer = new Map<string, FreeRoamAuraTier>();
     let lastCameraAt = 0;
     let lastOffscreenAt = 0;
     cameraCenterRef.current = [
@@ -210,6 +252,30 @@ export function MapScene({
       routeSource?.setData(`/data/${encodeURIComponent(currentRace.routeId)}.geojson`);
       gateSource?.setData(gatesGeoJson(currentRace.gates));
       appliedRouteId = currentRace.routeId;
+    };
+
+    const syncFreeRoam = () => {
+      if (!map || !loaded) return;
+      const state = freeRoamRef.current;
+      const visible = Boolean(state?.enabled && freeRoamVisibleRef.current);
+      const source = map.getSource('free-roam-pickups') as GeoJSONSource | undefined;
+      if (state !== appliedFreeRoamState) {
+        source?.setData(pickupsGeoJson(state));
+        auraByPlayer = new Map(
+          (state?.standings ?? []).map((standing) => [standing.playerId, standing.auraTier]),
+        );
+        appliedFreeRoamState = state;
+      }
+      if (visible !== pickupsVisible) {
+        const visibility = visible ? 'visible' : 'none';
+        map.setLayoutProperty('free-roam-pickups-common', 'visibility', visibility);
+        map.setLayoutProperty('free-roam-pickups-rare', 'visibility', visibility);
+        pickupsVisible = visible;
+      }
+      if (containerRef.current) {
+        containerRef.current.dataset.freeRoamVisible = String(visible);
+        containerRef.current.dataset.freeRoamPickupCount = String(visible ? state?.pickups.length ?? 0 : 0);
+      }
     };
 
     const createMap = async () => {
@@ -283,6 +349,53 @@ export function MapScene({
               'circle-opacity': 0.78,
             },
           });
+          const freeRoamState = freeRoamRef.current;
+          pickupsVisible = Boolean(freeRoamState?.enabled && freeRoamVisibleRef.current);
+          map.addSource('free-roam-pickups', {
+            type: 'geojson',
+            data: pickupsGeoJson(freeRoamState),
+          });
+          map.addLayer({
+            id: 'free-roam-pickups-common',
+            type: 'circle',
+            source: 'free-roam-pickups',
+            filter: ['==', ['get', 'kind'], 'common'],
+            layout: { visibility: pickupsVisible ? 'visible' : 'none' },
+            paint: {
+              'circle-radius': 6,
+              'circle-color': '#70f2e2',
+              'circle-stroke-color': '#0c2422',
+              'circle-stroke-width': 2,
+              'circle-opacity': 0.94,
+              'circle-blur': 0.08,
+            },
+          });
+          map.addLayer({
+            id: 'free-roam-pickups-rare',
+            type: 'circle',
+            source: 'free-roam-pickups',
+            filter: ['==', ['get', 'kind'], 'rare'],
+            layout: { visibility: pickupsVisible ? 'visible' : 'none' },
+            paint: {
+              'circle-radius': 8,
+              'circle-color': '#f7c95c',
+              'circle-stroke-color': '#3a2b0a',
+              'circle-stroke-width': 2.5,
+              'circle-opacity': 0.98,
+              'circle-blur': 0.05,
+            },
+          });
+          appliedFreeRoamState = freeRoamState;
+          auraByPlayer = new Map(
+            (freeRoamState?.standings ?? [])
+              .map((standing) => [standing.playerId, standing.auraTier]),
+          );
+          if (containerRef.current) {
+            containerRef.current.dataset.freeRoamVisible = String(pickupsVisible);
+            containerRef.current.dataset.freeRoamPickupCount = String(
+              pickupsVisible ? freeRoamState?.pickups.length ?? 0 : 0,
+            );
+          }
           appliedRouteId = currentRace.routeId;
 
           const localElement = createMarkerElement(profile, profile.nickname, 'local');
@@ -304,6 +417,9 @@ export function MapScene({
           const feedback = driveFeedbackRef.current;
           const serverNow = Date.now() + serverClockOffsetRef.current;
           syncRoute();
+          syncFreeRoam();
+          const freeRoamState = freeRoamRef.current;
+          const showFreeRoam = Boolean(freeRoamState?.enabled && freeRoamVisibleRef.current);
 
           if (localMarker) {
             localMarker.marker.setLngLat([local.longitude, local.latitude]);
@@ -319,6 +435,7 @@ export function MapScene({
               ? 'drop-shadow(0 0 7px rgb(17 191 210 / 42%))'
               : '';
             const selfId = selfIdRef.current;
+            setAuraTier(localMarker, showFreeRoam ? freeRoamState?.self?.auraTier ?? 0 : 0);
             updateBubble(localMarker, selfId ? socialSignalsRef.current.get(selfId) : undefined, serverNow);
           }
 
@@ -390,6 +507,7 @@ export function MapScene({
             }
             rendered.marker.setLngLat([player.longitude, player.latitude]);
             rendered.car.style.transform = `rotate(${player.heading}deg)`;
+            setAuraTier(rendered, showFreeRoam ? auraByPlayer.get(playerId) ?? 0 : 0);
             updateBubble(rendered, socialSignalsRef.current.get(playerId), serverNow);
           });
 
@@ -461,6 +579,7 @@ export function MapScene({
   }, [
     driveFeedbackRef,
     ghostPlaybackRef,
+    freeRoamRef,
     localStateRef,
     onError,
     onOffscreenChange,
@@ -477,6 +596,12 @@ export function MapScene({
       ref={containerRef}
       className="map-container"
       data-testid="map-container"
+      data-free-roam-visible={Boolean(freeRoamRef.current?.enabled && freeRoamVisible)}
+      data-free-roam-pickup-count={
+        freeRoamRef.current?.enabled && freeRoamVisible
+          ? freeRoamRef.current.pickups.length
+          : 0
+      }
       role="application"
       aria-label="Mapa jugable de El Salvador"
     />

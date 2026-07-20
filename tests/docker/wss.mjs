@@ -6,6 +6,7 @@ const timeoutMs = Number(process.env.SMOKE_TIMEOUT_MS ?? 15_000);
 const runFeatureSmoke = process.env.SMOKE_FEATURES === '1';
 const expectedRoomCapacity = Number(process.env.EXPECTED_LOBBY_CAPACITY ?? 32);
 const expectedGuidesEnabled = process.env.EXPECTED_GUIDES_ENABLED === '1';
+const expectedFreeRoamEnabled = process.env.EXPECTED_FREE_ROAM_ENABLED === '1';
 
 async function waitForCondition(label, predicate) {
   const deadline = Date.now() + timeoutMs;
@@ -77,6 +78,7 @@ try {
     assert.equal(joined.roomCapacity, expectedRoomCapacity);
     assert.equal(joined.race.modeId, 'ruta-relampago-v1');
     assert.match(joined.race.routeId, /^sprint-(?:centro|escalon|monumento)-v1$/);
+    assert.equal(joined.freeRoam.enabled, expectedFreeRoamEnabled);
     const joinedHumanCount = joined.players.filter((player) => player.actorType === 'human').length;
     if (expectedGuidesEnabled && joinedHumanCount < 4) {
       socket.emit('client:metric', { name: 'map-ready', bucket: '<1s', device: 'desktop' });
@@ -103,7 +105,7 @@ try {
   }
 
   process.stdout.write(
-    `WSS smoke passed for ${deployUrl.origin}${runFeatureSmoke ? ' with v1.4 feature checks' : ''}.\n`,
+    `WSS smoke passed for ${deployUrl.origin}${runFeatureSmoke ? ' with feature checks' : ''}.\n`,
   );
 } finally {
   socket.disconnect();

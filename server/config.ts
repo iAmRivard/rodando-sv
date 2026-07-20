@@ -9,6 +9,7 @@ export interface ServerConfig {
   snapshotHz: number;
   resumeTtlMs: number;
   guidesEnabled: boolean;
+  freeRoamCollectiblesEnabled: boolean;
   logLevel: 'silent' | 'error' | 'warn' | 'info' | 'debug';
 }
 
@@ -57,6 +58,10 @@ export function loadServerConfig(env: NodeJS.ProcessEnv = process.env): ServerCo
     snapshotHz: integerFromEnv(env.SNAPSHOT_HZ, 10, 1, 30),
     resumeTtlMs: integerFromEnv(env.RESUME_TTL_MS, 20_000, 1_000, 300_000),
     guidesEnabled: booleanFromEnv(env.GUIDES_ENABLED, false),
+    freeRoamCollectiblesEnabled: booleanFromEnv(
+      env.FREE_ROAM_COLLECTIBLES_ENABLED,
+      false,
+    ),
     logLevel: requestedLevel && LOG_LEVELS.has(requestedLevel) ? requestedLevel : 'info',
   };
 }

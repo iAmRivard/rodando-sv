@@ -44,6 +44,8 @@ interface RacePanelProps {
   serverClockOffsetRef: MutableRefObject<number>;
   previousBest?: number | null;
   bestTime?: number | null;
+  collapseToken: number;
+  onExpandedChange: (expanded: boolean) => void;
   onJoin: () => void;
   onLeave: () => void;
 }
@@ -54,6 +56,8 @@ export function RacePanel({
   serverClockOffsetRef,
   previousBest,
   bestTime,
+  collapseToken,
+  onExpandedChange,
   onJoin,
   onLeave,
 }: RacePanelProps) {
@@ -85,6 +89,16 @@ export function RacePanel({
   const subscribed = Boolean(selfId && race.subscribedPlayerIds.includes(selfId));
   const queuedPlayerIds = race.queuedPlayerIds ?? [];
   const queuePosition = selfId ? queuedPlayerIds.indexOf(selfId) + 1 : 0;
+
+  useEffect(() => {
+    if (collapseToken > 0 && race.status === 'open' && !subscribed) {
+      setExpanded(false);
+    }
+  }, [collapseToken, race.status, subscribed]);
+
+  useEffect(() => {
+    onExpandedChange(expanded);
+  }, [expanded, onExpandedChange]);
 
   useEffect(() => {
     if (race.status !== 'open' || subscribed) {

@@ -1,10 +1,10 @@
 # Rodando SV
 
-Juego web 2D de conducción multijugador sobre un mapa autónomo de El Salvador. El piloto v1.4a reúne
+Juego web 2D de conducción multijugador sobre un mapa autónomo de El Salvador. La versión v1.5 reúne
 a los jugadores en paseos públicos de hasta 32 personas, permite compartir invitaciones y ofrece
 mangas opcionales de 12 entre Centro, Escalón y Monumento sin abandonar el mismo mundo. Su manejo
-sube a 38 m/s, responde antes al joystick y conserva una física idéntica para todos los carros. En
-paseos con poca ocupación puede añadir guías ambientales, siempre identificadas y fuera de carreras.
+sube a 38 m/s, responde antes al joystick y conserva una física idéntica para todos los carros. El
+paseo libre puede habilitar `Racha SV`, una recolección ambiental sin ataques ni ventajas físicas.
 
 El proyecto es una aplicación nueva y ligera inspirada en
 [`iAmRivard/mvp-elsalvador-game`](https://github.com/iAmRivard/mvp-elsalvador-game). Reutiliza su
@@ -24,6 +24,7 @@ completo en ejecución.
 - Bocina y cuatro mensajes rápidos de proximidad, sin chat libre ni historial.
 - Fantasma local v2 del mejor recorrido, sonido por checkpoint, derrape visual y cámara con anticipación.
 - Controles WASD/flechas en escritorio; joystick relativo a la pantalla, freno y centrado en móvil.
+- Racha SV opcional: chispas compartidas, combo de ocho segundos, aura cosmética y ranking efímero.
 - Hasta tres guías ambientales opcionales en paseos con 1–3 personas, con distintivo `GUÍA`, saludo
   inicial y movimiento por rutas locales; no cuentan como personas ni participan en carreras.
 - Backend efímero de una sola réplica, sin cuentas, chat, base de datos, Redis ni volúmenes.
@@ -60,6 +61,7 @@ Las variables admitidas están documentadas en `.env.example`:
 | `SNAPSHOT_HZ` | `10` | Frecuencia de snapshots del mundo. |
 | `RESUME_TTL_MS` | `20000` | Ventana para recuperar identidad y posición tras desconexión. |
 | `GUIDES_ENABLED` | `false` | Habilita el piloto de guías ambientales. Usa `true` solo en el despliegue donde se evaluará. |
+| `FREE_ROAM_COLLECTIBLES_ENABLED` | `false` | Habilita Racha SV para todos los paseos del proceso. |
 | `LOG_LEVEL` | `info` | Nivel de registro del backend. |
 
 `PORT=3000` se usa solamente para escuchar dentro del contenedor o durante desarrollo.
@@ -70,7 +72,8 @@ contexto Docker; no debe copiarse, importarse ni convertirse en variable de Vite
 ## Observabilidad y privacidad
 
 El backend emite cada minuto un agregado JSON de salas, ocupación, memoria, retraso máximo del tick,
-entradas, reanudaciones, desconexiones, señales sociales, carreras y altas, bajas y saludos de guías.
+entradas, reanudaciones, desconexiones, señales sociales, carreras, guías y actividad agregada de
+Racha SV.
 El cliente solo puede reportar
 métricas cerradas de carga, primer movimiento, invitación y profundidad de sesión a 2, 5 y 10
 minutos; no existe un evento arbitrario. `map-ready` y la profundidad se separan por la ocupación
@@ -81,6 +84,8 @@ Dokploy aplique la retención operativa elegida por quien administra el servidor
 logs de acceso, evitando registrar IP, User-Agent, códigos de sala o identificadores de transporte.
 Las métricas de guías son únicamente contadores agregados (`guideAdded`, `guideRemoved` y
 `guideGreetings`): no incluyen identidades, ubicaciones ni datos adicionales del navegador.
+Racha SV registra únicamente exposición, primera recolección, cantidad por tipo, hitos y el mejor
+resultado dentro de rangos cerrados. Nunca registra la ubicación de una chispa o del jugador.
 
 Los récords y fantasmas del manejo anterior permanecen en `localStorage`, pero v1.3 utiliza claves
 v2 nuevas para que los tiempos no mezclen físicas distintas. El juego avisa este reinicio una sola
@@ -96,6 +101,18 @@ consumen `MAX_PLAYERS`, no aparecen en el contador humano y no entran a parrilla
 El piloto debe compararse durante 24–48 horas con el periodo anterior usando profundidad de sesión e
 interacciones humanas, además de los contadores agregados de guías. La etiqueta visible `GUÍA` evita
 presentarlas como personas reales. No se añadió ninguna dependencia externa ni persistencia.
+
+## Racha SV v1.5
+
+`FREE_ROAM_COLLECTIBLES_ENABLED` permanece apagada por defecto. Cuando vale `true`, cada paseo genera
+chispas comunes y raras alrededor de quienes exploran libremente. Pasar sobre ellas aumenta una
+racha de ocho segundos y desbloquea tres niveles de aura puramente cosméticos. Las chispas son
+compartidas y el servidor determina quién recoge cada una usando el movimiento ya validado.
+
+El HUD muestra la racha, el mejor resultado y una clasificación plegable de la sesión. Al entrar a
+la playlist competitiva se ocultan las chispas y se desactiva la recolección para ese jugador; las
+carreras, el manejo y sus récords no cambian. El único dato persistente es el mejor personal guardado
+en el navegador. Para evaluar esta versión sin mezclar señales, mantén `GUIDES_ENABLED=false`.
 
 ## Verificación rápida
 
@@ -179,8 +196,8 @@ las cabeceras descritas por la guía de
    `docker-compose.yml`.
 2. Configura `PUBLIC_ORIGIN` con el origen HTTPS definitivo, sin una ruta final. Conserva
    `WORLD_ID=san-salvador`, `MAX_PLAYERS=32`, `LOBBY_CAPACITY=32`, `SNAPSHOT_HZ=10`,
-   `RESUME_TTL_MS=20000` y `LOG_LEVEL=info` mientras el juego use una sola réplica. Para activar el
-   piloto v1.4a desde el primer despliegue, añade `GUIDES_ENABLED=true`.
+   `RESUME_TTL_MS=20000`, `GUIDES_ENABLED=false` y `LOG_LEVEL=info` mientras el juego use una sola
+   réplica. Para activar Racha SV añade `FREE_ROAM_COLLECTIBLES_ENABLED=true`.
 3. En Domains, asocia el dominio únicamente al servicio `web`, puerto de contenedor `80`, y activa
    HTTPS. No asocies un dominio ni un puerto público al servicio `realtime`.
 4. Despliega. Nginx conserva `Upgrade`, `Connection` y `X-Forwarded-Proto`, por lo que Socket.IO usa
@@ -204,13 +221,14 @@ sola petición Range por respuesta y aplica una CSP de mismo origen. La polític
 host actual para WS/WSS, bloquea geolocalización, cámara y micrófono y evita que la aplicación sea
 embebida en un frame.
 
-Dokploy debe ejecutar una sola réplica de `realtime`: paseos, invitaciones, carreras y tokens de
-reanudación, así como las guías, viven únicamente en memoria. Un paseo se elimina cuando queda sin jugadores ni
-reservas de reanudación; cualquier reinicio o despliegue invalida todos los códigos. Escalar
+Dokploy debe ejecutar una sola réplica de `realtime`: paseos, invitaciones, carreras, Racha SV y
+tokens de reanudación, así como las guías, viven únicamente en memoria. Un paseo se elimina cuando
+queda sin jugadores ni reservas de reanudación; cualquier reinicio o despliegue invalida todos los códigos. Escalar
 horizontalmente requiere primero un adaptador Socket.IO compartido y almacenamiento distribuido.
 
-El rollback operativo no requiere revertir código: cambia `GUIDES_ENABLED=false` y vuelve a desplegar
-o reinicia `realtime`. Los jugadores humanos, carreras y controles continúan funcionando sin guías.
+El rollback operativo no requiere revertir código: cambia `FREE_ROAM_COLLECTIBLES_ENABLED=false` o
+`GUIDES_ENABLED=false`, según el piloto que quieras detener, y vuelve a desplegar. Los jugadores,
+carreras y controles continúan funcionando con ambas banderas apagadas.
 
 El Compose de producción usa `expose`, no `ports`, como recomienda la documentación de Domains de
 Dokploy. Al asociar el dominio, Dokploy añade su red de Traefik al servicio `web`; la red privada
@@ -226,12 +244,14 @@ La última validación se hace con dos teléfonos reales:
 
 1. Abrir el dominio HTTPS en ambos, elegir perfiles diferentes y entrar.
 2. Compartir el enlace del paseo y confirmar que ambos ven los mismos coches y apodos.
-3. Apagar la red de un teléfono durante menos de 20 segundos, reactivarla y confirmar la reanudación.
-4. Suscribirse desde ambos y verificar rondas automáticas, la misma cuenta regresiva, rotación de
+3. Con `FREE_ROAM_COLLECTIBLES_ENABLED=true`, confirmar que ambos ven las mismas chispas, recoger
+   una, formar una racha y comprobar que el HUD y las chispas se ocultan al competir.
+4. Apagar la red de un teléfono durante menos de 20 segundos, reactivarla y confirmar la reanudación.
+5. Suscribirse desde ambos y verificar rondas automáticas, la misma cuenta regresiva, rotación de
    ruta, checkpoints, fantasma local y resultados.
-5. Probar bocina y mensajes rápidos cerca y lejos; confirmar que no aparecen fuera del paseo.
-6. Girar pantalla y comprobar que el joystick siempre mueve hacia el lado indicado, sin salir del área segura.
-7. Confirmar que la atribución OSM sigue visible y que no hay solicitudes a OpenAI, ElevenLabs ni
+6. Probar bocina y mensajes rápidos cerca y lejos; confirmar que no aparecen fuera del paseo.
+7. Girar pantalla y comprobar que el joystick siempre mueve hacia el lado indicado, sin salir del área segura.
+8. Confirmar que la atribución OSM sigue visible y que no hay solicitudes a OpenAI, ElevenLabs ni
    servicios cartográficos externos.
 
 ## Licencia
