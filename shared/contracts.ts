@@ -23,6 +23,8 @@ export type ClientMetricName = (typeof CLIENT_METRIC_NAMES)[number];
 export type ClientMetricBucket = (typeof CLIENT_METRIC_BUCKETS)[number];
 export type SessionDepthMilestone = (typeof SESSION_DEPTH_MILESTONES)[number];
 export type PlayerActorType = 'human' | 'guide';
+export type FreeRoamPickupKind = 'common' | 'rare';
+export type FreeRoamAuraTier = 0 | 5 | 10 | 25;
 
 export interface JoinProfile {
   nickname: string;
@@ -140,6 +142,58 @@ export interface RaceState {
   standings: RaceStanding[];
 }
 
+export interface FreeRoamPickup {
+  pickupId: string;
+  kind: FreeRoamPickupKind;
+  value: 1 | 3;
+  longitude: number;
+  latitude: number;
+  expiresAt: number;
+}
+
+export interface FreeRoamStanding {
+  playerId: string;
+  nickname: string;
+  currentStreak: number;
+  bestStreak: number;
+  auraTier: FreeRoamAuraTier;
+  position: number;
+}
+
+export interface FreeRoamSelf extends FreeRoamStanding {
+  expiresAt: number | null;
+}
+
+export interface FreeRoamState {
+  enabled: boolean;
+  revision: number;
+  serverTime: number;
+  streakWindowMs: number;
+  pickups: FreeRoamPickup[];
+  standings: FreeRoamStanding[];
+  self: FreeRoamSelf | null;
+}
+
+export interface FreeRoamDelta {
+  revision: number;
+  serverTime: number;
+  upsertedPickups: FreeRoamPickup[];
+  removedPickupIds: string[];
+  standings: FreeRoamStanding[];
+}
+
+export interface FreeRoamAward {
+  pickupId: string;
+  kind: FreeRoamPickupKind;
+  value: 1 | 3;
+  currentStreak: number;
+  bestStreak: number;
+  auraTier: FreeRoamAuraTier;
+  milestone: 5 | 10 | 25 | null;
+  serverTime: number;
+  expiresAt: number;
+}
+
 export interface WorldJoined {
   selfId: string;
   resumeToken: string;
@@ -151,6 +205,7 @@ export interface WorldJoined {
   spawn: SpawnPoint;
   players: PlayerSnapshot[];
   race: RaceState;
+  freeRoam: FreeRoamState;
 }
 
 export interface WorldSnapshot {
@@ -196,5 +251,7 @@ export interface ServerToClientEvents {
   'player:correction': (payload: PlayerCorrection) => void;
   'race:state': (payload: RaceState) => void;
   'social:signal': (payload: SocialSignal) => void;
+  'free-roam:delta': (payload: FreeRoamDelta) => void;
+  'free-roam:award': (payload: FreeRoamAward) => void;
   'system:error': (payload: SystemError) => void;
 }

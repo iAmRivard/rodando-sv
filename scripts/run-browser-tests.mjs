@@ -46,10 +46,14 @@ async function stop(child) {
   child.unref();
 }
 
-async function runPlaywright(baseUrl) {
+async function runPlaywright(
+  baseUrl,
+  args = process.argv.slice(2),
+  environment = {},
+) {
   const cli = start(
-    ['node_modules/@playwright/test/cli.js', 'test', ...process.argv.slice(2)],
-    { ...process.env, PLAYWRIGHT_BASE_URL: baseUrl },
+    ['node_modules/@playwright/test/cli.js', 'test', ...args],
+    { ...process.env, ...environment, PLAYWRIGHT_BASE_URL: baseUrl },
   );
   return new Promise((resolve, reject) => {
     cli.once('error', reject);
@@ -67,7 +71,9 @@ try {
   } else {
     const serverEnv = {
       ...process.env,
-      GUIDES_ENABLED: process.env.GUIDES_ENABLED ?? 'true',
+      GUIDES_ENABLED: process.env.GUIDES_ENABLED ?? 'false',
+      FREE_ROAM_COLLECTIBLES_ENABLED:
+        process.env.FREE_ROAM_COLLECTIBLES_ENABLED ?? 'true',
       PORT: realtimePort,
       REALTIME_PROXY_TARGET: `http://127.0.0.1:${realtimePort}`,
     };
@@ -82,7 +88,45 @@ try {
       serverEnv,
     );
     await waitForUrl(localBaseUrl, web, 'Vite test server');
-    exitCode = await runPlaywright(localBaseUrl);
+    exitCode = await runPlaywright(
+      localBaseUrl,
+      process.argv.slice(2),
+      { FREE_ROAM_EXPECT_DISABLED: 'false' },
+    );
+
+    if (exitCode === 0 && process.argv.slice(2).length === 0) {
+      const disabledRealtimePort = process.env.PLAYWRIGHT_DISABLED_REALTIME_PORT
+        ?? String(Number(realtimePort) + 1);
+      const disabledWebPort = process.env.PLAYWRIGHT_DISABLED_WEB_PORT
+        ?? String(Number(webPort) + 1);
+      const disabledBaseUrl = `http://127.0.0.1:${disabledWebPort}`;
+      const disabledEnv = {
+        ...serverEnv,
+        GUIDES_ENABLED: 'false',
+        FREE_ROAM_COLLECTIBLES_ENABLED: 'false',
+        PORT: disabledRealtimePort,
+        REALTIME_PROXY_TARGET: `http://127.0.0.1:${disabledRealtimePort}`,
+      };
+      const disabledRealtime = start(
+        ['--import', 'tsx', 'server/index.ts'],
+        disabledEnv,
+      );
+      await waitForUrl(
+        `http://127.0.0.1:${disabledRealtimePort}/api/healthz`,
+        disabledRealtime,
+        'Feature-disabled realtime test server',
+      );
+      const disabledWeb = start(
+        ['node_modules/vite/bin/vite.js', '--host', '127.0.0.1', '--port', disabledWebPort],
+        disabledEnv,
+      );
+      await waitForUrl(disabledBaseUrl, disabledWeb, 'Feature-disabled Vite test server');
+      exitCode = await runPlaywright(
+        disabledBaseUrl,
+        ['--project=mobile-chromium', '--grep', '@free-roam-off'],
+        { FREE_ROAM_EXPECT_DISABLED: 'true' },
+      );
+    }
   }
 } finally {
   for (const child of children.reverse()) await stop(child);

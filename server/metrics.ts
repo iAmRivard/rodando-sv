@@ -3,10 +3,19 @@ import type { Logger } from './logger.js';
 
 export const ENTRY_OCCUPANCY_BUCKETS = ['1', '2-3', '4-8', '9+'] as const;
 export const SESSION_SPEED_BUCKETS = ['<50%', '50-80%', '>80%'] as const;
+export const FREE_ROAM_BEST_STREAK_BUCKETS = [
+  '0',
+  '1-4',
+  '5-9',
+  '10-24',
+  '25+',
+] as const;
 
 export type EntryOccupancyBucket = (typeof ENTRY_OCCUPANCY_BUCKETS)[number];
 export type SessionSpeedBucket = (typeof SESSION_SPEED_BUCKETS)[number];
 export type SessionDevice = ClientMetric['device'];
+export type FreeRoamBestStreakBucket =
+  (typeof FREE_ROAM_BEST_STREAK_BUCKETS)[number];
 
 export type ActivityMetric =
   | 'joins'
@@ -28,7 +37,16 @@ export type ActivityMetric =
   | 'correctionsInvalid'
   | 'guideAdded'
   | 'guideRemoved'
-  | 'guideGreetings';
+  | 'guideGreetings'
+  | 'freeRoamSpawned'
+  | 'freeRoamExpired'
+  | 'freeRoamCommonCollected'
+  | 'freeRoamRareCollected'
+  | 'freeRoamStreak5'
+  | 'freeRoamStreak10'
+  | 'freeRoamStreak25'
+  | 'freeRoamSessions'
+  | 'freeRoamFirstCollects';
 
 export interface ClientMetricAggregate {
   name: ClientMetric['name'];
@@ -42,6 +60,11 @@ export interface ClientMetricAggregate {
 export interface SessionSpeedAggregate {
   device: SessionDevice;
   bucket: SessionSpeedBucket;
+  count: number;
+}
+
+export interface FreeRoamBestStreakAggregate {
+  bucket: FreeRoamBestStreakBucket;
   count: number;
 }
 
@@ -66,6 +89,15 @@ export interface ActivityAggregate {
   guideAdded: number;
   guideRemoved: number;
   guideGreetings: number;
+  freeRoamSpawned: number;
+  freeRoamExpired: number;
+  freeRoamCommonCollected: number;
+  freeRoamRareCollected: number;
+  freeRoamStreak5: number;
+  freeRoamStreak10: number;
+  freeRoamStreak25: number;
+  freeRoamSessions: number;
+  freeRoamFirstCollects: number;
 }
 
 export interface OperationalAggregate {
@@ -98,7 +130,25 @@ const EMPTY_ACTIVITY: ActivityAggregate = {
   guideAdded: 0,
   guideRemoved: 0,
   guideGreetings: 0,
+  freeRoamSpawned: 0,
+  freeRoamExpired: 0,
+  freeRoamCommonCollected: 0,
+  freeRoamRareCollected: 0,
+  freeRoamStreak5: 0,
+  freeRoamStreak10: 0,
+  freeRoamStreak25: 0,
+  freeRoamSessions: 0,
+  freeRoamFirstCollects: 0,
 };
+
+export function freeRoamBestStreakBucket(bestStreak: number): FreeRoamBestStreakBucket {
+  const normalized = Number.isFinite(bestStreak) ? Math.max(0, Math.floor(bestStreak)) : 0;
+  if (normalized === 0) return '0';
+  if (normalized <= 4) return '1-4';
+  if (normalized <= 9) return '5-9';
+  if (normalized <= 24) return '10-24';
+  return '25+';
+}
 
 export function entryOccupancyBucket(playerCount: number): EntryOccupancyBucket {
   const normalizedCount = Number.isFinite(playerCount)
@@ -160,6 +210,8 @@ export class AnonymousMetrics {
   >();
   private readonly lifetimeSessionSpeed = new Map<string, number>();
   private readonly windowSessionSpeed = new Map<string, number>();
+  private readonly lifetimeFreeRoamBestStreak = new Map<FreeRoamBestStreakBucket, number>();
+  private readonly windowFreeRoamBestStreak = new Map<FreeRoamBestStreakBucket, number>();
   private readonly lifetimeActivity: ActivityAggregate = { ...EMPTY_ACTIVITY };
   private windowActivity: ActivityAggregate = { ...EMPTY_ACTIVITY };
   private tickLagMaximumMs = 0;
@@ -194,9 +246,23 @@ export class AnonymousMetrics {
     return bucket;
   }
 
-  recordActivity(metric: ActivityMetric): void {
-    this.lifetimeActivity[metric] += 1;
-    this.windowActivity[metric] += 1;
+  recordActivity(metric: ActivityMetric, count = 1): void {
+    const incrementBy = Number.isFinite(count) ? Math.max(0, Math.floor(count)) : 0;
+    this.lifetimeActivity[metric] += incrementBy;
+    this.windowActivity[metric] += incrementBy;
+  }
+
+  recordFreeRoamBestStreak(bestStreak: number): FreeRoamBestStreakBucket {
+    const bucket = freeRoamBestStreakBucket(bestStreak);
+    this.lifetimeFreeRoamBestStreak.set(
+      bucket,
+      (this.lifetimeFreeRoamBestStreak.get(bucket) ?? 0) + 1,
+    );
+    this.windowFreeRoamBestStreak.set(
+      bucket,
+      (this.windowFreeRoamBestStreak.get(bucket) ?? 0) + 1,
+    );
+    return bucket;
   }
 
   observeTickLag(lagMs: number): void {
@@ -211,6 +277,10 @@ export class AnonymousMetrics {
 
   getSessionSpeedAggregates(): SessionSpeedAggregate[] {
     return this.toSessionSpeedAggregates(this.lifetimeSessionSpeed);
+  }
+
+  getFreeRoamBestStreakAggregates(): FreeRoamBestStreakAggregate[] {
+    return this.toFreeRoamBestStreakAggregates(this.lifetimeFreeRoamBestStreak);
   }
 
   getActivity(): ActivityAggregate {
@@ -229,6 +299,9 @@ export class AnonymousMetrics {
       activity: { ...this.windowActivity },
       clientMetrics: this.toClientAggregates(this.windowClient),
       sessionMaximumSpeed: this.toSessionSpeedAggregates(this.windowSessionSpeed),
+      freeRoamBestStreak: this.toFreeRoamBestStreakAggregates(
+        this.windowFreeRoamBestStreak,
+      ),
       ...operational,
       rssBytes: process.memoryUsage().rss,
       tickLagMaximumMs: Math.round(this.tickLagMaximumMs),
@@ -236,6 +309,7 @@ export class AnonymousMetrics {
     this.windowStartedAt = now;
     this.windowClient.clear();
     this.windowSessionSpeed.clear();
+    this.windowFreeRoamBestStreak.clear();
     this.windowActivity = { ...EMPTY_ACTIVITY };
     this.tickLagMaximumMs = 0;
     return true;
@@ -275,5 +349,17 @@ export class AnonymousMetrics {
           SESSION_SPEED_BUCKETS.indexOf(right.bucket)
         );
       });
+  }
+
+  private toFreeRoamBestStreakAggregates(
+    source: Map<FreeRoamBestStreakBucket, number>,
+  ): FreeRoamBestStreakAggregate[] {
+    return [...source.entries()]
+      .map(([bucket, count]) => ({ bucket, count }))
+      .sort(
+        (left, right) =>
+          FREE_ROAM_BEST_STREAK_BUCKETS.indexOf(left.bucket) -
+          FREE_ROAM_BEST_STREAK_BUCKETS.indexOf(right.bucket),
+      );
   }
 }

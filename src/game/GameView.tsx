@@ -4,6 +4,9 @@ import type {
   ClientMetric,
   ClientMetricBucket,
   ClientToServerEvents,
+  FreeRoamAward,
+  FreeRoamDelta,
+  FreeRoamState,
   JoinProfile,
   PlayerSnapshot,
   RaceParticipantStatus,
@@ -22,6 +25,7 @@ import {
   RACE_CONFIG,
   RACE_ROUTES,
 } from '../../shared/world';
+import { FreeRoamHud } from '../components/FreeRoamHud';
 import { GameHud } from '../components/GameHud';
 import { MobileControls } from '../components/MobileControls';
 import { OffscreenIndicators } from '../components/OffscreenIndicators';
@@ -35,6 +39,13 @@ import {
 import { useUiStore } from '../state/ui';
 import { gameAudio } from './audio';
 import { bindKeyboard, mergeDriveInputs } from './controls';
+import {
+  applyFreeRoamAward,
+  applyFreeRoamDelta,
+  claimFreeRoamOnboarding,
+  loadFreeRoamBest,
+  saveValidatedFreeRoamBest,
+} from './freeRoam';
 import type { GhostPlayback } from './ghost';
 import { pushSnapshot, type PlayerBuffer } from './interpolation';
 import { idleDriveInput, stepVehicle, type VehicleState } from './movement';
@@ -204,6 +215,7 @@ export default function GameView({
     active: false,
     ghost: loadRouteGhost(INITIAL_RACE.routeId),
   });
+  const freeRoamRef = useRef<FreeRoamState | null>(null);
   const metricStartedAtRef = useRef(performance.now());
   const activeSessionMsRef = useRef(0);
   const sentMetricsRef = useRef(new Set<string>());
@@ -228,6 +240,14 @@ export default function GameView({
   const [inviteFallbackUrl, setInviteFallbackUrl] = useState('');
   const [roomNotice, setRoomNotice] = useState('');
   const [checkpointFeedback, setCheckpointFeedback] = useState<CheckpointFeedback | null>(null);
+  const [freeRoam, setFreeRoam] = useState<FreeRoamState | null>(null);
+  const [freeRoamBest, setFreeRoamBest] = useState(loadFreeRoamBest);
+  const [showFreeRoamOnboarding, setShowFreeRoamOnboarding] = useState(false);
+  const [racePanelCollapseToken, setRacePanelCollapseToken] = useState(0);
+  const [freeRoamPanelCollapseToken, setFreeRoamPanelCollapseToken] = useState(0);
+  const [expandedExplorationPanel, setExpandedExplorationPanel] = useState<
+    'race' | 'free-roam' | null
+  >(null);
 
   const connection = useUiStore((state) => state.connection);
   const mapStatus = useUiStore((state) => state.mapStatus);
@@ -237,6 +257,11 @@ export default function GameView({
   const setSystemError = useUiStore((state) => state.setSystemError);
   const resetUi = useUiStore((state) => state.reset);
   const currentParticipant = race.participants.find((item) => item.playerId === selfId);
+  const freeRoamVisible = Boolean(
+    selfId
+    && freeRoam?.enabled
+    && !race.subscribedPlayerIds.includes(selfId),
+  );
   const canDrive = Boolean(selfId)
     && connection === 'connected'
     && !(race.status === 'countdown' && currentParticipant?.status === 'ready');
@@ -292,11 +317,41 @@ export default function GameView({
     };
   }, [connection, queueMetric]);
 
+  useEffect(() => {
+    if (!showFreeRoamOnboarding) return undefined;
+    const timeoutId = window.setTimeout(() => setShowFreeRoamOnboarding(false), 8_500);
+    return () => window.clearTimeout(timeoutId);
+  }, [showFreeRoamOnboarding]);
+
+  useEffect(() => {
+    if (freeRoamVisible && claimFreeRoamOnboarding()) {
+      setShowFreeRoamOnboarding(true);
+    }
+  }, [freeRoamVisible]);
+
   const showCheckpointFeedback = useCallback((title: string, detail: string) => {
     if (feedbackTimerRef.current !== undefined) window.clearTimeout(feedbackTimerRef.current);
     setCheckpointFeedback({ id: Date.now(), title, detail });
     if (!window.matchMedia('(prefers-reduced-motion: reduce)').matches) navigator.vibrate?.(24);
     feedbackTimerRef.current = window.setTimeout(() => setCheckpointFeedback(null), 1_050);
+  }, []);
+
+  const handleRacePanelExpandedChange = useCallback((expanded: boolean) => {
+    if (expanded) {
+      setExpandedExplorationPanel('race');
+      setFreeRoamPanelCollapseToken((token) => token + 1);
+    } else {
+      setExpandedExplorationPanel((current) => current === 'race' ? null : current);
+    }
+  }, []);
+
+  const handleFreeRoamPanelExpandedChange = useCallback((expanded: boolean) => {
+    if (expanded) {
+      setExpandedExplorationPanel('free-roam');
+      setRacePanelCollapseToken((token) => token + 1);
+    } else {
+      setExpandedExplorationPanel((current) => current === 'free-roam' ? null : current);
+    }
   }, []);
 
   const sendSocialAction = useCallback((action: SocialAction) => {
@@ -477,6 +532,11 @@ export default function GameView({
       const humanCount = payload.players.filter((player) => player.actorType === 'human').length;
       setOnlineCount(Math.max(humanCount, 1));
       setRace(payload.race);
+      freeRoamRef.current = payload.freeRoam;
+      setFreeRoam(payload.freeRoam);
+      if (payload.freeRoam.self) {
+        setFreeRoamBest(saveValidatedFreeRoamBest(payload.freeRoam.self.bestStreak));
+      }
       setBestTime(loadBestTime(payload.race.routeId));
       ghostPlaybackRef.current = {
         routeId: payload.race.routeId,
@@ -532,6 +592,30 @@ export default function GameView({
         gameAudio.playHorn();
       }
     };
+    const onFreeRoamDelta = (payload: FreeRoamDelta) => {
+      setFreeRoam((current) => {
+        if (!current) return current;
+        const next = applyFreeRoamDelta(current, payload, selfIdRef.current);
+        freeRoamRef.current = next;
+        return next;
+      });
+    };
+    const onFreeRoamAward = (payload: FreeRoamAward) => {
+      setFreeRoam((current) => {
+        if (!current) return current;
+        const next = applyFreeRoamAward(current, payload);
+        freeRoamRef.current = next;
+        return next;
+      });
+      setFreeRoamBest(saveValidatedFreeRoamBest(payload.bestStreak));
+      if (payload.milestone !== null) {
+        gameAudio.playCheckpoint();
+        showCheckpointFeedback(
+          `RACHA ${payload.milestone}`,
+          payload.milestone === 25 ? '¡La calle es tuya!' : 'Seguí encadenando chispas',
+        );
+      }
+    };
     const onSystemError: ServerToClientEvents['system:error'] = (payload) => {
       if (payload.code === 'NOT_JOINED' && fallbackFromRoomRef.current) {
         joinedRef.current = false;
@@ -576,6 +660,8 @@ export default function GameView({
     socket.on('player:correction', onCorrection);
     socket.on('race:state', setRace);
     socket.on('social:signal', onSocialSignal);
+    socket.on('free-roam:delta', onFreeRoamDelta);
+    socket.on('free-roam:award', onFreeRoamAward);
     socket.on('system:error', onSystemError);
 
     const networkInterval = window.setInterval(() => {
@@ -604,9 +690,10 @@ export default function GameView({
       joinedRef.current = false;
       playerBuffersRef.current.clear();
       socialSignalsRef.current.clear();
+      freeRoamRef.current = null;
       joinPublicRoomRef.current = () => undefined;
     };
-  }, [onRoomResolved, profile, setConnection, setSystemError]);
+  }, [onRoomResolved, profile, setConnection, setSystemError, showCheckpointFeedback]);
 
   useEffect(() => {
     setBestTime(loadBestTime(race.routeId));
@@ -764,7 +851,11 @@ export default function GameView({
   }, [onLeave]);
 
   return (
-    <main className="game-screen" data-testid="game-screen">
+    <main
+      className="game-screen"
+      data-testid="game-screen"
+      data-expanded-panel={expandedExplorationPanel ?? 'none'}
+    >
       <MapScene
         key={mapAttempt}
         profile={profile}
@@ -776,6 +867,8 @@ export default function GameView({
         selfIdRef={selfIdRef}
         socialSignalsRef={socialSignalsRef}
         ghostPlaybackRef={ghostPlaybackRef}
+        freeRoamRef={freeRoamRef}
+        freeRoamVisible={freeRoamVisible}
         recenterToken={recenterToken}
         onReady={mapReady}
         onError={mapError}
@@ -795,11 +888,23 @@ export default function GameView({
         onRecenter={recenter}
         onLeave={leave}
       />
+      <FreeRoamHud
+        freeRoam={freeRoam}
+        selfId={selfId}
+        storedBest={freeRoamBest}
+        visible={freeRoamVisible}
+        showOnboarding={showFreeRoamOnboarding}
+        collapseToken={freeRoamPanelCollapseToken}
+        onExpandedChange={handleFreeRoamPanelExpandedChange}
+        onDismissOnboarding={() => setShowFreeRoamOnboarding(false)}
+      />
       <RacePanel
         race={race}
         selfId={selfId}
         serverClockOffsetRef={serverClockOffsetRef}
         bestTime={loadBestTime(race.routeId)}
+        collapseToken={racePanelCollapseToken}
+        onExpandedChange={handleRacePanelExpandedChange}
         onJoin={() => socketRef.current?.emit('race:join')}
         onLeave={() => socketRef.current?.emit('race:leave')}
       />

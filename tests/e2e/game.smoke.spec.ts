@@ -55,6 +55,17 @@ function boxesOverlap(
     && first.y + first.height > second.y;
 }
 
+async function expectExplorationPanelsDoNotOverlap(page: Page) {
+  await expect.poll(async () => {
+    const [raceBox, freeRoamBox] = await Promise.all([
+      page.getByTestId('race-panel').boundingBox(),
+      page.getByTestId('free-roam-hud').boundingBox(),
+    ]);
+    if (!raceBox || !freeRoamBox) return true;
+    return boxesOverlap(raceBox, freeRoamBox);
+  }).toBe(false);
+}
+
 interface LocalPosition {
   longitude: number;
   latitude: number;
@@ -95,11 +106,37 @@ async function driveJoystick(
   return { before, after, coast };
 }
 
-test('personalización, sala, presencia, señales y serie funcionan', async ({ browser, page }, testInfo) => {
+test('personalización, Racha SV, presencia, señales y serie funcionan', async ({ browser, page }, testInfo) => {
   test.setTimeout(70_000);
   const suffix = `${testInfo.project.name}-${Date.now().toString(36)}`;
   const roomCode = await enterGame(page, `Maya-${suffix.slice(-8)}`, { customize: true });
   await expect(page.getByRole('button', { name: 'Invitar al paseo' })).toBeVisible();
+  await expect(page.getByTestId('free-roam-hud')).toBeVisible();
+  await expect(page.getByTestId('free-roam-onboarding')).toBeVisible();
+  const map = page.getByTestId('map-container');
+  await expect(map).toHaveAttribute('data-free-roam-visible', 'true');
+  await expect.poll(async () => Number(await map.getAttribute('data-free-roam-pickup-count')))
+    .toBeGreaterThan(0);
+  await page.getByTestId('free-roam-onboarding').getByRole('button', { name: 'Entendido' }).click();
+  if (testInfo.project.name.includes('mobile')) {
+    for (const width of [412, 360]) {
+      await page.setViewportSize({ width, height: 800 });
+      await page.getByRole('button', { name: /Carreras/ }).click();
+      await expect(page.locator('#race-panel-content')).toBeVisible();
+      await expectExplorationPanelsDoNotOverlap(page);
+
+      await page.getByTestId('free-roam-toggle').click();
+      await expect(page.getByTestId('free-roam-ranking')).toBeVisible();
+      await expect(page.locator('#race-panel-content')).toBeHidden();
+      await expectExplorationPanelsDoNotOverlap(page);
+      await page.getByTestId('free-roam-toggle').click();
+    }
+  } else {
+    await page.getByTestId('free-roam-toggle').click();
+    await expect(page.getByTestId('free-roam-ranking')).toBeVisible();
+    await page.getByTestId('free-roam-toggle').click();
+  }
+  await expect(page.getByTestId('free-roam-ranking')).toBeHidden();
 
   const secondContext = await browser.newContext(
     testInfo.project.name.includes('mobile')
@@ -117,21 +154,7 @@ test('personalización, sala, presencia, señales y serie funcionan', async ({ b
     await expect(page.getByTestId('player-count')).toContainText('2 rodando');
     await expect(secondPage.getByTestId('player-count')).toContainText('2 rodando');
     await expect(page.locator('[data-remote-player][data-actor-type="human"]')).toHaveCount(1);
-    await expect.poll(
-      async () => page.locator('[data-actor-type="guide"]').count(),
-    ).toBeGreaterThan(0);
-    await expect(page.locator('.player-marker__guide-badge').first()).toHaveText('GUÍA');
-    await expect(page.locator('[data-actor-type="guide"]').first()).toHaveAttribute(
-      'aria-label',
-      /^Guía /,
-    );
-
-    await page.keyboard.press('1');
-    await expect(
-      secondPage
-        .locator('[data-remote-player][data-actor-type="human"] .player-marker__bubble')
-        .filter({ hasText: '¡Hola!' }),
-    ).toBeVisible();
+    await expect(page.locator('[data-actor-type="guide"]')).toHaveCount(0);
 
     if (testInfo.project.name.includes('mobile')) {
       await page.setViewportSize({ width: 915, height: 412 });
@@ -212,6 +235,17 @@ test('personalización, sala, presencia, señales y serie funcionan', async ({ b
     await expect(page.getByTestId('race-panel')).toHaveAttribute('data-race-state', /countdown|running/);
     await expect(page.getByTestId('race-leave')).toBeVisible();
     await expect(secondPage.getByTestId('race-leave')).toBeVisible();
+    await expect(map).toHaveAttribute('data-free-roam-visible', 'false');
+    await expect(page.getByTestId('free-roam-hud')).toBeHidden();
+
+    // The shared grid guarantees proximity; random exploration spawns can be 270 m apart.
+    await page.keyboard.press('1');
+    await expect(
+      secondPage
+        .locator('[data-remote-player][data-actor-type="human"] .player-marker__bubble')
+        .filter({ hasText: '¡Hola!' }),
+    ).toBeVisible();
+
     await expect(page.getByTestId('race-panel')).toHaveAttribute('data-race-state', 'running');
 
     const checkpoint = page.getByTestId('race-panel');
@@ -258,4 +292,34 @@ test('una invitación vencida conserva la salida a sala pública', async ({ page
     .not.toBe('ZZZZZZZZ');
   await expect(page).toHaveURL(/[?&]sala=[A-HJ-NP-Z2-9]{8}/);
   await expect(page.getByTestId('player-count')).toContainText('1 rodando');
+});
+
+test('@free-roam-off el paseo sigue operativo con Racha desactivada', async ({ page }) => {
+  test.skip(
+    process.env.FREE_ROAM_EXPECT_DISABLED !== 'true',
+    'El runner ejecuta este caso en un servidor aislado con la bandera apagada.',
+  );
+  test.setTimeout(30_000);
+  await enterGame(page, 'SinRacha');
+
+  const map = page.getByTestId('map-container');
+  await expect(map).toHaveAttribute('data-free-roam-visible', 'false');
+  await expect(map).toHaveAttribute('data-free-roam-pickup-count', '0');
+  await expect(page.getByTestId('free-roam-hud')).toBeHidden();
+  await expect(page.getByTestId('free-roam-onboarding')).toBeHidden();
+
+  await expect(page.locator('.joystick')).toBeVisible();
+  await expect(page.getByRole('button', { name: 'Freno' })).toBeVisible();
+  const east = await driveJoystick(page, { x: 1, y: 0 });
+  expect(east.after.longitude).toBeGreaterThan(east.before.longitude);
+
+  await page.getByRole('button', { name: /Carreras/ }).click();
+  const joinRace = page.getByTestId('race-join');
+  await expect(joinRace).toBeVisible();
+  await joinRace.click();
+  await expect(page.getByTestId('race-panel')).toHaveAttribute(
+    'data-race-state',
+    /countdown|running/,
+  );
+  await expect(page.getByTestId('race-leave')).toBeVisible();
 });

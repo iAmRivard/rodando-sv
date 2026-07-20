@@ -2,6 +2,7 @@ import { describe, expect, it } from 'vitest';
 import {
   AnonymousMetrics,
   entryOccupancyBucket,
+  freeRoamBestStreakBucket,
   sessionSpeedBucket,
 } from '../../server/metrics.js';
 import type { Logger } from '../../server/logger.js';
@@ -104,6 +105,32 @@ describe('anonymous v1.3 metrics', () => {
     ]);
   });
 
+  it('buckets free-roam session bests without retaining player identity', () => {
+    expect([0, 1, 4, 5, 9, 10, 24, 25, 80].map(freeRoamBestStreakBucket)).toEqual([
+      '0',
+      '1-4',
+      '1-4',
+      '5-9',
+      '5-9',
+      '10-24',
+      '10-24',
+      '25+',
+      '25+',
+    ]);
+
+    const metrics = new AnonymousMetrics(0);
+    metrics.recordFreeRoamBestStreak(0);
+    metrics.recordFreeRoamBestStreak(7);
+    metrics.recordFreeRoamBestStreak(7);
+    metrics.recordFreeRoamBestStreak(25);
+
+    expect(metrics.getFreeRoamBestStreakAggregates()).toEqual([
+      { bucket: '0', count: 1 },
+      { bucket: '5-9', count: 2 },
+      { bucket: '25+', count: 1 },
+    ]);
+  });
+
   it('logs and resets the 60-second window without resetting lifetime totals', () => {
     const entries: Array<{ message: string; details?: Record<string, unknown> }> = [];
     const logger: Logger = {
@@ -115,9 +142,12 @@ describe('anonymous v1.3 metrics', () => {
     const metrics = new AnonymousMetrics(0);
     metrics.recordClient({ name: 'map-ready', bucket: '<1s', device: 'mobile' }, '2-3');
     metrics.recordSessionMaximumSpeed('mobile', 38, 38);
+    metrics.recordFreeRoamBestStreak(12);
     metrics.recordActivity('guideAdded');
     metrics.recordActivity('guideRemoved');
     metrics.recordActivity('guideGreetings');
+    metrics.recordActivity('freeRoamSessions');
+    metrics.recordActivity('freeRoamFirstCollects');
 
     expect(metrics.flushIfDue(59_999, logger, operationalSnapshot())).toBe(false);
     expect(metrics.flushIfDue(60_000, logger, operationalSnapshot())).toBe(true);
@@ -127,10 +157,13 @@ describe('anonymous v1.3 metrics', () => {
       details: {
         clientMetrics: [{ entryOccupancy: '2-3', count: 1 }],
         sessionMaximumSpeed: [{ device: 'mobile', bucket: '>80%', count: 1 }],
+        freeRoamBestStreak: [{ bucket: '10-24', count: 1 }],
         activity: {
           guideAdded: 1,
           guideRemoved: 1,
           guideGreetings: 1,
+          freeRoamSessions: 1,
+          freeRoamFirstCollects: 1,
         },
       },
     });
@@ -139,20 +172,28 @@ describe('anonymous v1.3 metrics', () => {
     expect(entries[1]?.details).toMatchObject({
       clientMetrics: [],
       sessionMaximumSpeed: [],
+      freeRoamBestStreak: [],
       activity: {
         guideAdded: 0,
         guideRemoved: 0,
         guideGreetings: 0,
+        freeRoamSessions: 0,
+        freeRoamFirstCollects: 0,
       },
     });
     expect(metrics.getClientAggregates()).toHaveLength(1);
     expect(metrics.getSessionSpeedAggregates()).toEqual([
       { device: 'mobile', bucket: '>80%', count: 1 },
     ]);
+    expect(metrics.getFreeRoamBestStreakAggregates()).toEqual([
+      { bucket: '10-24', count: 1 },
+    ]);
     expect(metrics.getActivity()).toMatchObject({
       guideAdded: 1,
       guideRemoved: 1,
       guideGreetings: 1,
+      freeRoamSessions: 1,
+      freeRoamFirstCollects: 1,
     });
   });
 });

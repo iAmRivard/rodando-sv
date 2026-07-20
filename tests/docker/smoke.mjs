@@ -5,6 +5,7 @@ const baseUrl = new URL(process.env.BASE_URL ?? 'http://127.0.0.1');
 const timeoutMs = Number(process.env.SMOKE_TIMEOUT_MS ?? 10_000);
 const expectedRoomCapacity = Number(process.env.EXPECTED_LOBBY_CAPACITY ?? 32);
 const expectedGuidesEnabled = process.env.EXPECTED_GUIDES_ENABLED === '1';
+const expectedFreeRoamEnabled = process.env.EXPECTED_FREE_ROAM_ENABLED === '1';
 const routeAssets = [
   ['sprint-centro-v1', 1_010],
   ['sprint-escalon-v1', 999.61],
@@ -36,6 +37,7 @@ async function checkHealth() {
     if (path === '/api/healthz') apiHealth = await response.json();
   }
   assert.equal(apiHealth?.guides?.enabled, expectedGuidesEnabled);
+  assert.equal(apiHealth?.freeRoam?.enabled, expectedFreeRoamEnabled);
 }
 
 async function checkPmtilesRange() {
@@ -141,6 +143,7 @@ async function checkSocket() {
 
     let latestGuideSnapshot = null;
     let guideGreeting = null;
+    let latestFreeRoamDelta = null;
     socket.on('world:snapshot', (snapshot) => {
       if (snapshot.players.some((player) => player.actorType === 'guide')) {
         latestGuideSnapshot = snapshot;
@@ -148,6 +151,9 @@ async function checkSocket() {
     });
     socket.on('social:signal', (signal) => {
       if (signal.playerId.startsWith('guide:')) guideGreeting = signal;
+    });
+    socket.on('free-roam:delta', (delta) => {
+      if (delta.upsertedPickups.length > 0) latestFreeRoamDelta = delta;
     });
     const joinedPromise = new Promise((resolve, reject) => {
       const timer = setTimeout(() => reject(new Error('world:joined timed out')), timeoutMs);
@@ -172,6 +178,17 @@ async function checkSocket() {
     assert.equal(joined.race.modeId, 'ruta-relampago-v1');
     assert.equal(joined.race.heatCapacity, 12);
     assert.deepEqual(joined.race.queuedPlayerIds, []);
+    assert.equal(joined.freeRoam.enabled, expectedFreeRoamEnabled);
+    if (expectedFreeRoamEnabled) {
+      if (joined.freeRoam.pickups.length === 0) {
+        await waitForCondition('free-roam pickup delta', () => latestFreeRoamDelta !== null);
+      }
+      const freeRoamPickupCount = joined.freeRoam.pickups.length
+        || latestFreeRoamDelta.upsertedPickups.length;
+      assert.ok(freeRoamPickupCount > 0, 'Racha SV must publish pickups');
+      const health = await (await fetchWithTimeout('/api/healthz')).json();
+      assert.ok(health.freeRoam.pickups > 0);
+    }
     const joinedHumanCount = joined.players.filter((player) => player.actorType === 'human').length;
     if (expectedGuidesEnabled && joinedHumanCount < 4) {
       socket.emit('client:metric', { name: 'map-ready', bucket: '<1s', device: 'desktop' });
